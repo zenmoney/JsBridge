@@ -4,6 +4,7 @@ package app.zenmoney.jsbridge
 
 import co.touchlab.stately.concurrency.Lock
 import co.touchlab.stately.concurrency.withLock
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
 import kotlin.concurrent.atomics.AtomicInt
@@ -79,11 +80,15 @@ expect sealed class JsContext(
 
     /**
      * Marks this context closed, schedules cleanup on its event-loop dispatcher, and returns a job completed after
-     * cleanup. Cancelling the returned job does not cancel closing the context.
+     * cleanup. Cancelling the returned job does not cancel closing the context. A cleanup failure completes the job
+     * exceptionally; use invokeOnCompletion to inspect it (Job.join only waits for completion).
      */
     fun closeAsync(): Job
 
-    /** Closes this context synchronously. Must be called on the thread that owns the JavaScript runtime. */
+    /**
+     * Closes this context on the thread that owns the JavaScript runtime. Implementations may defer cleanup that
+     * cannot safely finish synchronously. Use [closeAsync] to await completion of all cleanup.
+     */
     abstract override fun close()
 
     internal abstract fun getObjectValue(
@@ -615,7 +620,15 @@ internal class JsContextCore(
         }
     }
 
-    fun close(closeRuntime: () -> Unit) {
+    fun close(closeRuntime: () -> Unit) =
+        closeCore {
+            closeRuntime()
+            null
+        }
+
+    fun closeWithCompletion(closeRuntime: () -> Deferred<Unit>) = closeCore(closeRuntime)
+
+    private fun closeCore(closeRuntime: () -> Deferred<Unit>?) {
         beginClose()
         // A close handler may call close() recursively while beginClose() is still notifying handlers.
         // The original close call will perform cleanup after notification finishes.
@@ -624,6 +637,7 @@ internal class JsContextCore(
         }
 
         var failure = closeHandlerFailure.load()
+        var runtimeCleanup: Deferred<Unit>? = null
         try {
             _valueReferences?.close()
             _valueReferences = null
@@ -635,22 +649,49 @@ internal class JsContextCore(
             tagReader = null
             tagSetter = null
             plainValueFrame = null
-            closeRuntime()
+            runtimeCleanup = closeRuntime()
         } catch (e: Throwable) {
             if (failure == null) {
                 failure = e
             } else {
                 failure.addSuppressed(e)
             }
-        } finally {
-            state.store(STATE_CLOSED)
         }
 
+        val cleanup = runtimeCleanup
+        if (cleanup != null && cleanup.isCompleted) {
+            // Preserve synchronous close failures when native cleanup has already finished.
+            try {
+                cleanup.getCompleted()
+            } catch (error: Throwable) {
+                if (failure == null) {
+                    failure = error
+                } else if (failure !== error) {
+                    failure.addSuppressed(error)
+                }
+            }
+            completeClose(failure)
+        } else if (cleanup != null) {
+            val previousFailure = failure
+            cleanup.invokeOnCompletion { cleanupFailure ->
+                val combined = previousFailure ?: cleanupFailure
+                if (previousFailure != null && cleanupFailure != null && previousFailure !== cleanupFailure) {
+                    previousFailure.addSuppressed(cleanupFailure)
+                }
+                completeClose(combined)
+            }
+        } else {
+            completeClose(failure)
+        }
+        failure?.let { throw it }
+    }
+
+    private fun completeClose(failure: Throwable?) {
+        state.store(STATE_CLOSED)
         if (failure == null) {
             closeJob.complete()
         } else {
             closeJob.completeExceptionally(failure)
-            throw failure
         }
     }
 

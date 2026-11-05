@@ -7,6 +7,8 @@ import androidx.collection.mutableIntObjectMapOf
 import app.zenmoney.jsbridge.serialization.JsValueWire
 import co.touchlab.stately.concurrency.Lock
 import co.touchlab.stately.concurrency.withLock
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.launch
 
 private class JsWebViewThrownError(
@@ -25,6 +27,18 @@ private class JsWebViewPendingRequest(
 }
 private typealias JsWebViewPendingRequests = MutableIntObjectMap<JsWebViewPendingRequest>
 
+/**
+ * A JavaScript context backed by a native WebView.
+ *
+ * [close] immediately invalidates the context and prevents queued dispatches from starting new native evaluations.
+ * Native cleanup runs immediately on the main thread; from other threads it is dispatched without waiting, since
+ * the main thread may be waiting for the caller. Reusing a caller-owned WebView finishes pending cleanup before
+ * installing the replacement adapter.
+ *
+ * The job returned by [closeAsync] completes after context cleanup and the native WebView disposal callback have
+ * finished, including cleanup deferred by a previous [close]. Runtime disposal JavaScript is submitted before
+ * native disposal; completion does not wait for a renderer acknowledgement.
+ */
 class JsWebViewContext internal constructor(
     createWebView: (contextId: Int) -> JsWebView,
 ) : JsContext(Unit) {
@@ -347,9 +361,13 @@ class JsWebViewContext internal constructor(
         core.removeValue(value)
     }
 
+    /**
+     * Closes the context on its owning thread. Native WebView cleanup runs immediately on the main thread or is
+     * dispatched without waiting from other threads. Use [closeAsync] to await deferred cleanup.
+     */
     override fun close() {
         createWebView = null
-        core.close {
+        core.closeWithCompletion {
             cancelPendingRequests(takePendingRequests())
             functionByCallbackId.clear()
             promiseExecutorByCallbackId.clear()
@@ -547,10 +565,20 @@ class JsWebViewContext internal constructor(
         try {
             return request.await(debug)
         } catch (error: Throwable) {
-            // Native execution failed without a protocol reply, so any refcount prefix may or may not
-            // have run. Close instead of retrying that batch. This runs on the context's dispatcher,
-            // where completed synchronous replies have already been decoded into their scopes.
-            if (nativeFailure) close()
+            // A native failure leaves execution and refcounts uncertain. Retire the
+            // context even if a reply arrives later; the submitted operation must not be retried.
+            // This runs on the context's dispatcher after completed replies have been decoded.
+            if (nativeFailure) {
+                try {
+                    close()
+                    // Native cleanup may finish later. Keep its failure attached to the original request error.
+                    closeAsync().invokeOnCompletion { failure ->
+                        if (failure != null && failure !== error) error.addSuppressed(failure)
+                    }
+                } catch (failure: Throwable) {
+                    if (failure !== error) error.addSuppressed(failure)
+                }
+            }
             throw error
         } finally {
             withPendingRequests {
@@ -672,24 +700,20 @@ class JsWebViewContext internal constructor(
                 webView = createdWebView
             } catch (e: Throwable) {
                 createdWebView.onMessage = {}
-                runCatching { createdWebView.disposeRuntime() }
-                runCatching { createdWebView.close() }
+                runCatching { createdWebView.disposeAndClose() }
                 throw e
             }
         }
     }
 
-    private fun closeWebView() {
+    private fun closeWebView(): Deferred<Unit> {
         val initializedWebView = webView
         webView = null
         if (initializedWebView != null) {
             initializedWebView.onMessage = {}
-            try {
-                initializedWebView.disposeRuntime()
-            } finally {
-                initializedWebView.close()
-            }
+            return initializedWebView.disposeAndClose()
         }
+        return CompletableDeferred(Unit)
     }
 
     private fun dispatchWebViewNativeCallback(block: () -> Unit) {

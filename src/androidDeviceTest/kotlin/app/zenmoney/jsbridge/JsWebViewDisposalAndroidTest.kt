@@ -4,13 +4,98 @@ import android.content.Context
 import android.webkit.WebView
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.Job
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class JsWebViewDisposalAndroidTest {
+    @Test
+    fun closeDoesNotWaitForMainAndCloseAsyncTracksNativeCleanup() =
+        assertDeferredClose { context ->
+            context.close()
+            context.closeAsync()
+        }
+
+    @Test
+    fun closeAsyncDoesNotWaitForMainAndReportsNativeCleanupFailure() =
+        assertDeferredClose(IllegalArgumentException("Native disposal failed")) { it.closeAsync() }
+
+    @Test
+    fun closeOnMainCompletesNativeCleanupBeforeReturning() {
+        lateinit var webView: WebView
+        onMain { webView = WebView(ApplicationProvider.getApplicationContext<Context>()) }
+        var disposed = false
+        val context = JsWebViewContext(webView, disposeWebView = { disposed = true })
+        try {
+            context.evaluateScript("42").close()
+            onMain {
+                context.close()
+                assertTrue(disposed)
+                assertTrue(context.closeAsync().isCompleted)
+            }
+        } finally {
+            context.close()
+            onMain { webView.destroy() }
+        }
+    }
+
+    private fun assertDeferredClose(
+        failure: Throwable? = null,
+        close: (JsWebViewContext) -> Job,
+    ) {
+        lateinit var webView: WebView
+        onMain { webView = WebView(ApplicationProvider.getApplicationContext<Context>()) }
+        var disposed = false
+        val context =
+            JsWebViewContext(webView, disposeWebView = {
+                disposed = true
+                failure?.let { throw it }
+            })
+        val returned = CountDownLatch(1)
+        val cleanupCompleted = CountDownLatch(1)
+        var returnedWithoutMain = false
+        var completion: Job? = null
+        var closeFailure: Throwable? = null
+        var reportedFailure: Throwable? = null
+        try {
+            context.evaluateScript("42").close()
+            onMain {
+                Thread {
+                    try {
+                        completion = close(context)
+                    } catch (error: Throwable) {
+                        closeFailure = error
+                    } finally {
+                        returned.countDown()
+                    }
+                }.start()
+                returnedWithoutMain = returned.await(2, TimeUnit.SECONDS)
+                if (returnedWithoutMain) {
+                    assertEquals(null, closeFailure)
+                    assertTrue(context.isClosed)
+                    assertFalse(disposed)
+                    assertFalse(checkNotNull(completion).isCompleted)
+                }
+                context.closeAsync().invokeOnCompletion {
+                    reportedFailure = it
+                    cleanupCompleted.countDown()
+                }
+            }
+            check(cleanupCompleted.await(5, TimeUnit.SECONDS))
+            assertTrue(disposed)
+            assertEquals(failure, reportedFailure)
+            assertTrue(returnedWithoutMain, "Closing must not wait for a blocked Main queue")
+            assertTrue(checkNotNull(completion).isCompleted)
+        } finally {
+            context.close()
+            onMain { webView.destroy() }
+        }
+    }
+
     @Test
     fun closingContextDisposesRuntimeAndKeepsExternalWebViewReusable() {
         lateinit var webView: WebView

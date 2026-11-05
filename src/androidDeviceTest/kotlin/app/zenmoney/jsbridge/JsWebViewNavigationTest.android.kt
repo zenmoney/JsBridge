@@ -265,27 +265,31 @@ class JsWebViewNavigationTest {
     }
 
     @Test
-    fun closesEachSessionOnceAndAllowsFinalDisposal() {
-        val webView = createWebView()
-        var disposals = 0
-        val keepWebView: (WebView) -> Unit = { disposals++ }
-        val first = JsWebViewContext(webView, disposeWebView = keepWebView)
-        try {
-            first.evaluateScript("1").close()
-            first.close()
-            assertEquals(1, disposals)
-            JsWebViewContext(webView, disposeWebView = keepWebView).use { second ->
-                second.evaluateScript("2").close()
+    fun closesEachSessionOnceAndAllowsFinalDisposal() =
+        runBlocking {
+            val webView = createWebView()
+            var disposals = 0
+            val keepWebView: (WebView) -> Unit = { disposals++ }
+            val first = JsWebViewContext(webView, disposeWebView = keepWebView)
+            try {
+                first.evaluateScript("1").close()
                 first.close()
-                assertEquals(3, second.evaluateScript("3").use { it.int })
+                withTimeout(5_000) { first.closeAsync().join() }
                 assertEquals(1, disposals)
+                val second = JsWebViewContext(webView, disposeWebView = keepWebView)
+                second.use {
+                    second.evaluateScript("2").close()
+                    first.close()
+                    assertEquals(3, second.evaluateScript("3").use { it.int })
+                    assertEquals(1, disposals)
+                }
+                withTimeout(5_000) { second.closeAsync().join() }
+                assertEquals(2, disposals)
+            } finally {
+                first.close()
+                onMain { webView.destroy() }
             }
-            assertEquals(2, disposals)
-        } finally {
-            first.close()
-            onMain { webView.destroy() }
         }
-    }
 
     private fun createWebView(): WebView {
         lateinit var webView: WebView

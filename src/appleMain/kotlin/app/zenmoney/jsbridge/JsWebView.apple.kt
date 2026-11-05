@@ -1,6 +1,9 @@
 package app.zenmoney.jsbridge
 
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.completeWith
 import platform.CoreFoundation.CFRunLoopRunInMode
 import platform.CoreFoundation.kCFRunLoopDefaultMode
 import platform.CoreGraphics.CGRectMake
@@ -23,6 +26,8 @@ import platform.darwin.dispatch_semaphore_wait
 import platform.darwin.dispatch_sync
 import platform.darwin.dispatch_time
 import kotlin.concurrent.Volatile
+
+private val pendingWebViewCleanups = JsWebViewDeferredCleanup<WKWebView>()
 
 @OptIn(ExperimentalForeignApi::class)
 @Suppress("FunctionName")
@@ -116,10 +121,16 @@ internal class AppleJsWebView(
     @Volatile
     private var isClosed = false
 
+    private val closeCompletion = CompletableDeferred<Unit>()
+
+    // Accessed only on the WebView thread; logical closure can precede deferred native disposal.
+    private var nativeCleanupStarted = false
+
     override var onMessage: (String) -> Unit = {}
 
     init {
         runOnWebViewThreadBlocking {
+            pendingWebViewCleanups.finish(webView)
             webView.configuration.userContentController.addScriptMessageHandler(messageHandler, JS_WEB_VIEW_IOS_HANDLER)
         }
     }
@@ -128,13 +139,42 @@ internal class AppleJsWebView(
         get() = NSThread.isMainThread()
 
     override fun close() {
-        runOnWebViewThreadBlocking {
-            if (isClosed) return@runOnWebViewThreadBlocking
-            isClosed = true
-            onMessage = {}
-            webView.configuration.userContentController.removeScriptMessageHandlerForName(JS_WEB_VIEW_IOS_HANDLER)
-            disposeWebView(webView)
-        }
+        val completion = disposeAndClose()
+        if (completion.isCompleted) completion.getCompleted()
+    }
+
+    override fun disposeAndClose(): Deferred<Unit> {
+        if (isClosed) return closeCompletion
+        isClosed = true
+        onMessage = {}
+        val cleanup =
+            pendingWebViewCleanups.enqueue(webView) {
+                closeCompletion.completeWith(
+                    runCatching {
+                        try {
+                            // Queued evaluations now skip this adapter, so submit disposal directly with its session guard.
+                            webView.evaluateJavaScript(
+                                "if ($JS_WEB_VIEW_BRIDGE && $JS_WEB_VIEW_BRIDGE.sessionId === $contextId) { $jsWebViewDisposeRuntimeScript }",
+                                null,
+                            )
+                        } finally {
+                            closeOnWebViewThread()
+                        }
+                    },
+                )
+            }
+        // Any cross-thread wait can deadlock if Main is waiting for this caller.
+        runOnWebViewThread { cleanup() }
+        return closeCompletion
+    }
+
+    private fun closeOnWebViewThread() {
+        if (nativeCleanupStarted) return
+        nativeCleanupStarted = true
+        isClosed = true
+        onMessage = {}
+        webView.configuration.userContentController.removeScriptMessageHandlerForName(JS_WEB_VIEW_IOS_HANDLER)
+        disposeWebView(webView)
     }
 
     override fun initializeRuntime() {

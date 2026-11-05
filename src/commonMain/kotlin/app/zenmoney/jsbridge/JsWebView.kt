@@ -1,5 +1,9 @@
 package app.zenmoney.jsbridge
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.completeWith
+
 internal interface JsWebView : AutoCloseable {
     var onMessage: (String) -> Unit
 
@@ -10,6 +14,20 @@ internal interface JsWebView : AutoCloseable {
     fun disposeRuntime() {
         evaluateJavaScript(jsWebViewDisposeRuntimeScript)
     }
+
+    /** Invalidates queued work immediately. Native adapters defer disposal when called outside Main. */
+    fun disposeAndClose(): Deferred<Unit> =
+        CompletableDeferred<Unit>().apply {
+            completeWith(
+                runCatching {
+                    try {
+                        disposeRuntime()
+                    } finally {
+                        close()
+                    }
+                },
+            )
+        }
 
     fun evaluateJavaScript(script: String)
 

@@ -6,6 +6,7 @@ import android.os.Looper
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.completeWith
 import kotlinx.coroutines.withTimeoutOrNull
 import java.lang.ref.WeakReference
@@ -14,6 +15,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 private var defaultAndroidContext: Context? = null
+private val pendingWebViewCleanups = JsWebViewDeferredCleanup<WebView>()
 
 fun JsWebViewContext.Companion.setDefaultAndroidContext(context: Context) {
     defaultAndroidContext = context.applicationContext
@@ -108,6 +110,11 @@ private class AndroidJsWebView(
     private val session = AndroidBridgeSession(contextId)
     private lateinit var nativeBridge: NativeBridge
 
+    @Volatile
+    private var isClosed = false
+
+    private val closeCompletion = CompletableDeferred<Unit>()
+
     override var onMessage: (String) -> Unit
         get() = session.onMessage
         set(value) {
@@ -116,6 +123,7 @@ private class AndroidJsWebView(
 
     init {
         runOnMainThreadBlocking {
+            pendingWebViewCleanups.finish(webView)
             nativeBridge = getOrCreateNativeBridge(webView)
             check(nativeBridge.session == null) { "Close the previous JsWebViewContext before reusing its WebView" }
             webView.evaluateJavascript(jsPromiseRejectionTrackingScript, null)
@@ -124,13 +132,43 @@ private class AndroidJsWebView(
     }
 
     override fun close() {
+        val completion = disposeAndClose()
+        if (completion.isCompleted) completion.getCompleted()
+    }
+
+    override fun disposeAndClose(): Deferred<Unit> {
+        if (isClosed) return closeCompletion
+        isClosed = true
         session.onMessage = {}
-        runOnMainThreadBlocking {
-            if (nativeBridge.session === session) {
-                nativeBridge.session = null
-                // The interface must survive when disposeWebView keeps the WebView alive.
-                disposeWebView(webView)
+        val cleanup =
+            pendingWebViewCleanups.enqueue(webView) {
+                closeCompletion.completeWith(
+                    runCatching {
+                        try {
+                            if (nativeBridge.session === session) {
+                                webView.evaluateJavascript(
+                                    "if ($JS_WEB_VIEW_BRIDGE && $JS_WEB_VIEW_BRIDGE.sessionId === ${session.id}) { $jsWebViewDisposeRuntimeScript }",
+                                    null,
+                                )
+                            }
+                        } finally {
+                            closeOnMainThread()
+                        }
+                    },
+                )
             }
+        // Any cross-thread wait can deadlock if Main is waiting for this caller.
+        AndroidMainThread.dispatch { cleanup() }
+        return closeCompletion
+    }
+
+    private fun closeOnMainThread() {
+        isClosed = true
+        session.onMessage = {}
+        if (nativeBridge.session === session) {
+            nativeBridge.session = null
+            // The interface must survive when disposeWebView keeps the WebView alive.
+            disposeWebView(webView)
         }
     }
 
@@ -150,7 +188,7 @@ private class AndroidJsWebView(
         onFailure: (Throwable) -> Unit,
     ) {
         AndroidMainThread.dispatch {
-            if (nativeBridge.session !== session) {
+            if (isClosed || nativeBridge.session !== session) {
                 onFailure(IllegalStateException("JsWebView is closed"))
                 return@dispatch
             }
@@ -170,7 +208,7 @@ private class AndroidJsWebView(
 
     private fun evaluateInSession(script: String) {
         AndroidMainThread.dispatch {
-            if (nativeBridge.session === session) {
+            if (!isClosed && nativeBridge.session === session) {
                 webView.evaluateJavascript(script, null)
             }
         }
