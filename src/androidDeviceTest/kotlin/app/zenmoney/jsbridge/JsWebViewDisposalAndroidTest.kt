@@ -10,9 +10,56 @@ import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class JsWebViewDisposalAndroidTest {
+    @Test
+    fun timeoutReturnsWhileMainIsBlockedAndReplacementCanReuseWebView() {
+        lateinit var webView: WebView
+        onMain { webView = WebView(ApplicationProvider.getApplicationContext<Context>()) }
+        var disposals = 0
+        val context = JsWebViewContext(webView, disposeWebView = { disposals++ })
+        val completed = CountDownLatch(1)
+        var failure: Throwable? = null
+        var returnedWithoutMain = false
+        try {
+            context.evaluateScript("42").close()
+            onMain {
+                Thread {
+                    try {
+                        context.evaluateScript("globalThis.__timedOutRequestRan = true").close()
+                    } catch (error: Throwable) {
+                        failure = error
+                    } finally {
+                        completed.countDown()
+                    }
+                }.start()
+                returnedWithoutMain = completed.await(12, TimeUnit.SECONDS)
+                if (returnedWithoutMain) {
+                    assertIs<JsWebViewContextTimeoutException>(failure)
+                    assertTrue(context.isClosed)
+                    assertEquals(0, disposals)
+                    val cleanup = context.closeAsync()
+                    assertFalse(cleanup.isCompleted)
+                    // Reuse before Main processes the old adapter's queued cleanup.
+                    JsWebViewContext(webView, disposeWebView = {}).use { replacement ->
+                        assertEquals("undefined", replacement.evaluateScript("typeof __timedOutRequestRan").use { it.string })
+                        assertEquals(1, disposals)
+                        assertTrue(cleanup.isCompleted)
+                        assertEquals(43, replacement.evaluateScript("43").use { it.int })
+                    }
+                }
+            }
+            // Let a broken implementation finish before failing, rather than leaving a blocked worker.
+            check(completed.await(5, TimeUnit.SECONDS))
+            assertTrue(returnedWithoutMain, "The timeout must reach its caller without waiting for Main")
+        } finally {
+            context.close()
+            onMain { webView.destroy() }
+        }
+    }
+
     @Test
     fun closeDoesNotWaitForMainAndCloseAsyncTracksNativeCleanup() =
         assertDeferredClose { context ->

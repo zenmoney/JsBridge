@@ -15,9 +15,9 @@ internal actual class JsWebViewBlockingRequest<T> {
         latch.countDown()
     }
 
-    actual fun await(debug: String): T {
-        check(latch.await(10, TimeUnit.SECONDS)) {
-            "Timed out executing JsWebViewContext.$debug"
+    actual fun await(operation: String): T {
+        if (!latch.await(10, TimeUnit.SECONDS)) {
+            throw JsWebViewContextTimeoutException(operation)
         }
         return checkNotNull(result).getOrThrow()
     }

@@ -79,24 +79,23 @@ internal actual class JsWebViewBlockingRequest<T> {
         latch.countDown()
     }
 
-    actual fun await(debug: String): T {
+    actual fun await(operation: String): T {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             // Preparing a script replies on WebView's bridge thread and queues native execution
             // back to main. Keep processing bridge tasks while this synchronous API waits.
             return AndroidMainThread.runBlocking {
-                check(
-                    withTimeoutOrNull(10_000) {
+                if (withTimeoutOrNull(10_000) {
                         completion.await()
                         true
-                    } == true,
+                    } != true
                 ) {
-                    "Timed out executing JsWebViewContext.$debug"
+                    throw JsWebViewContextTimeoutException(operation)
                 }
                 completion.getCompleted()
             }
         }
-        check(latch.await(10, TimeUnit.SECONDS)) {
-            "Timed out executing JsWebViewContext.$debug"
+        if (!latch.await(10, TimeUnit.SECONDS)) {
+            throw JsWebViewContextTimeoutException(operation)
         }
         return checkNotNull(result).getOrThrow()
     }

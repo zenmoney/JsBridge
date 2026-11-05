@@ -53,5 +53,5 @@ internal expect fun createJsWebView(contextId: Int): JsWebView
 internal expect class JsWebViewBlockingRequest<T>() {
     fun complete(result: Result<T>)
 
-    fun await(debug: String): T
+    fun await(operation: String): T
 }

@@ -2,6 +2,8 @@ package app.zenmoney.jsbridge
 
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.coroutines.Job
+import platform.CoreFoundation.CFRunLoopRunInMode
+import platform.CoreFoundation.kCFRunLoopDefaultMode
 import platform.CoreGraphics.CGRectMake
 import platform.Foundation.NSDate
 import platform.Foundation.NSThread
@@ -21,10 +23,65 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlin.time.TimeSource
 
 @OptIn(ExperimentalForeignApi::class)
 class JsAppleWebViewRequestFailureTest {
+    @Test
+    fun timeoutReturnsWhileMainIsBlockedAndReplacementCanReuseWebView() {
+        onMain {
+            val webView = WKWebView(CGRectMake(0.0, 0.0, 0.0, 0.0), WKWebViewConfiguration())
+            var disposals = 0
+            val context = JsWebViewContext(webView, disposeWebView = { disposals++ })
+            val started = dispatch_semaphore_create(0)
+            val completed = dispatch_semaphore_create(0)
+            var failure: Throwable? = null
+            try {
+                context.evaluateScript("42").close()
+                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT.toLong(), 0u)) {
+                    dispatch_semaphore_signal(started)
+                    try {
+                        context.evaluateScript("globalThis.__timedOutRequestRan = true").close()
+                    } catch (error: Throwable) {
+                        failure = error
+                    } finally {
+                        dispatch_semaphore_signal(completed)
+                    }
+                }
+                check(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5_000_000_000L)) == 0L)
+                // Main cannot process either the evaluation or native cleanup while waiting here.
+                val returnedWithoutMain = dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 12_000_000_000L)) == 0L
+                if (!returnedWithoutMain) {
+                    // Let a broken implementation finish so the regression fails without hanging the test process.
+                    val drainStarted = TimeSource.Monotonic.markNow()
+                    while (dispatch_semaphore_wait(completed, DISPATCH_TIME_NOW) != 0L) {
+                        check(drainStarted.elapsedNow().inWholeSeconds < 5) { "Worker did not finish after Main resumed" }
+                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.001, true)
+                    }
+                }
+                assertTrue(returnedWithoutMain, "The timeout must reach its caller without waiting for Main")
+                assertIs<JsWebViewContextTimeoutException>(failure)
+                assertTrue(context.isClosed)
+                assertEquals(0, disposals)
+                val cleanup = context.closeAsync()
+                assertFalse(cleanup.isCompleted)
+
+                // Reuse directly on Main, before it has processed the queued cleanup task.
+                JsWebViewContext(webView, disposeWebView = {}).use { replacement ->
+                    assertEquals("undefined", replacement.evaluateScript("typeof __timedOutRequestRan").use { it.string })
+                    assertEquals(1, disposals)
+                    assertTrue(cleanup.isCompleted)
+                    assertEquals(43, replacement.evaluateScript("43").use { it.int })
+                }
+            } finally {
+                context.close()
+                webView.stopLoading()
+            }
+        }
+    }
+
     @Test
     fun closeDoesNotWaitForMainAndCloseAsyncTracksNativeCleanup() =
         assertDeferredClose { context ->

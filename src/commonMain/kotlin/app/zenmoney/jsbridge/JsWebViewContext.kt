@@ -235,10 +235,18 @@ class JsWebViewContext internal constructor(
 
     override fun createDate(millis: Long): JsDate = evaluateScript("new Date($millis)") as JsDate
 
-    override fun createError(exception: Throwable): JsObject =
-        (evaluateScript("new Error(${(exception.message ?: exception.toString()).toJson()})") as JsObject).also {
-            it.setTag(NATIVE_EXCEPTION_TAG, exception)
+    override fun createError(exception: Throwable): JsObject {
+        if (core.isClosed) throw exception
+        return try {
+            (evaluateScript("new Error(${(exception.message ?: exception.toString()).toJson()})") as JsObject).also {
+                it.setTag(NATIVE_EXCEPTION_TAG, exception)
+            }
+        } catch (failure: Throwable) {
+            // Reporting a native error must not replace it with a bridge or JavaScript failure.
+            if (failure !== exception) exception.addSuppressed(failure)
+            throw exception
         }
+    }
 
     private var creatingException = false
 
@@ -525,10 +533,10 @@ class JsWebViewContext internal constructor(
 
     internal fun executeWebViewMessageBlockingAndDecode(
         message: JsWebViewMessage,
-        debug: String,
+        operation: String,
     ): JsValue =
         try {
-            createWebViewValue(executeWebViewMessageBlocking(message, debug))
+            createWebViewValue(executeWebViewMessageBlocking(message, operation))
         } catch (e: JsWebViewThrownError) {
             throw createWebViewValue(e.error).use { createException(it) }
         }
@@ -551,7 +559,7 @@ class JsWebViewContext internal constructor(
 
     private fun executeWebViewMessageBlocking(
         message: JsWebViewMessage,
-        debug: String,
+        operation: String,
     ): JsWebViewProtocolValue {
         drainDeallocatedHandles()
         val request = JsWebViewBlockingRequest<JsWebViewProtocolValue>()
@@ -563,12 +571,12 @@ class JsWebViewContext internal constructor(
                 request.complete(result)
             }
         try {
-            return request.await(debug)
+            return request.await(operation)
         } catch (error: Throwable) {
-            // A native failure leaves execution and refcounts uncertain. Retire the
+            // A timeout or native failure leaves execution and refcounts uncertain. Retire the
             // context even if a reply arrives later; the submitted operation must not be retried.
             // This runs on the context's dispatcher after completed replies have been decoded.
-            if (nativeFailure) {
+            if (nativeFailure || error is JsWebViewContextTimeoutException) {
                 try {
                     close()
                     // Native cleanup may finish later. Keep its failure attached to the original request error.

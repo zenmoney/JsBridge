@@ -92,10 +92,10 @@ internal actual class JsWebViewBlockingRequest<T> {
         dispatch_semaphore_signal(semaphore)
     }
 
-    actual fun await(debug: String): T {
+    actual fun await(operation: String): T {
         if (!NSThread.isMainThread()) {
-            check(dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 10_000_000_000L)) == 0L) {
-                "Timed out executing JsWebViewContext.$debug"
+            if (dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 10_000_000_000L)) != 0L) {
+                throw JsWebViewContextTimeoutException(operation)
             }
             return checkNotNull(result).getOrThrow()
         }
@@ -103,8 +103,8 @@ internal actual class JsWebViewBlockingRequest<T> {
         val deadline = NSDate().timeIntervalSinceReferenceDate + 10.0
         while (true) {
             result?.let { return it.getOrThrow() }
-            check(NSDate().timeIntervalSinceReferenceDate < deadline) {
-                "Timed out executing JsWebViewContext.$debug"
+            if (NSDate().timeIntervalSinceReferenceDate >= deadline) {
+                throw JsWebViewContextTimeoutException(operation)
             }
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.001, true)
         }
