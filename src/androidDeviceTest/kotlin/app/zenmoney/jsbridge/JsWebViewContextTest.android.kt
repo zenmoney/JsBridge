@@ -14,6 +14,12 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class JsWebViewContextTest : JsWebViewContextBaseTest() {
+    @Test
+    fun reportsRuntimeInstallationAndEvaluationEvents() {
+        JsWebViewContext.setDefaultAndroidContext(ApplicationProvider.getApplicationContext<Context>())
+        assertNativeWebViewEvaluationEvents(createJsWebView(1))
+    }
+
     override fun createContext(): JsContext = JsWebViewContext(ApplicationProvider.getApplicationContext<Context>())
 
     override fun runAsyncRuntimeTest(block: suspend CoroutineScope.() -> Unit) =

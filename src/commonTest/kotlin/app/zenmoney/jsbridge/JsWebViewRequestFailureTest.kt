@@ -5,6 +5,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -22,7 +23,9 @@ class JsWebViewRequestFailureTest {
                     lateReply = { onMessage("""["r",1,42]""") }
                     lateFailure = onFailure
                 } else {
+                    val onPreparationEvent = reportEvaluationEvent
                     onMessage("""["x",1,"prepared"]""")
+                    onPreparationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
                 }
             }
         JsWebViewContext(webView).use { context ->
@@ -32,6 +35,15 @@ class JsWebViewRequestFailureTest {
                 }
             assertEquals("Timed out executing JsWebViewContext", failure.message)
             assertEquals("eval", failure.operation)
+            val diagnostics = assertNotNull(failure.diagnostics)
+            assertEquals(context.id, diagnostics.contextId)
+            assertEquals(1, diagnostics.requestId)
+            assertEquals("script-execution", diagnostics.phase)
+            assertEquals("native-evaluation-requested", diagnostics.lastEvent)
+            assertEquals("native-evaluation-succeeded", diagnostics.runtimeLastEvent)
+            assertEquals(8, diagnostics.scriptChars)
+            assertFalse(diagnostics.toString().contains("private-test-value"))
+            assertFalse(failure.stackTraceToString().contains("contextId="))
             assertTrue(context.isClosed)
             assertTrue(webView.closed)
             checkNotNull(lateReply).invoke()
@@ -45,13 +57,18 @@ class JsWebViewRequestFailureTest {
     fun errorConversionTimeoutPreservesOriginalFailure() {
         // [model] Failure to report an exception to JavaScript must retain the original native exception.
         val original = IllegalArgumentException("Original callback failure")
-        val webView = FailureReportingWebView { _, _ -> }
+        val webView = FailureReportingWebView { _, _ -> reportEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED) }
         JsWebViewContext(webView).use { context ->
             val failure = assertFailsWith<IllegalArgumentException> { context.createError(original) }
             assertSame(original, failure)
             val timeout = assertIs<JsWebViewContextTimeoutException>(failure.suppressedExceptions.single())
             assertEquals("Timed out executing JsWebViewContext", timeout.message)
             assertEquals("eval", timeout.operation)
+            val diagnostics = assertNotNull(timeout.diagnostics)
+            assertEquals("script-preparation", diagnostics.phase)
+            assertEquals("native-evaluation-succeeded", diagnostics.lastEvent)
+            assertEquals("native-evaluation-succeeded", diagnostics.runtimeLastEvent)
+            assertFalse(diagnostics.toString().contains(original.message!!))
             assertTrue(context.isClosed)
             assertTrue(webView.closed)
         }
@@ -203,9 +220,26 @@ private class FailureReportingWebView(
     var closed = false
         private set
 
+    var reportEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit = {}
+        private set
+
     override fun initializeRuntime() = Unit
 
+    override fun initializeRuntime(onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit) {
+        onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
+    }
+
     override fun evaluateJavaScript(script: String) = Unit
+
+    override fun evaluateJavaScript(
+        script: String,
+        onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
+        onFailure: (Throwable) -> Unit,
+    ) {
+        reportEvaluationEvent = onEvaluationEvent
+        onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED)
+        evaluateJavaScript(script, onFailure)
+    }
 
     override fun evaluateJavaScript(
         script: String,

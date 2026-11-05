@@ -11,6 +11,10 @@ internal interface JsWebView : AutoCloseable {
         evaluateJavaScript(jsWebViewRuntimeScript)
     }
 
+    fun initializeRuntime(onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit) {
+        initializeRuntime()
+    }
+
     fun disposeRuntime() {
         evaluateJavaScript(jsWebViewDisposeRuntimeScript)
     }
@@ -37,6 +41,14 @@ internal interface JsWebView : AutoCloseable {
         onFailure: (Throwable) -> Unit,
     ) {
         evaluateJavaScript(script)
+    }
+
+    fun evaluateJavaScript(
+        script: String,
+        onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
+        onFailure: (Throwable) -> Unit,
+    ) {
+        evaluateJavaScript(script, onFailure)
     }
 }
 

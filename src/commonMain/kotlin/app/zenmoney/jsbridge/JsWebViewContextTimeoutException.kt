@@ -7,9 +7,20 @@ package app.zenmoney.jsbridge
  * This exception can be suppressed when reporting another native failure to JavaScript also times out.
  * Native cleanup does not wait for the main thread; its failures may be suppressed after this exception is thrown.
  *
- * The message is constant. Log [operation] explicitly for the operation name.
+ * The message is constant. Log [operation] and [diagnostics] explicitly for request details;
+ * they are not included in the message or stack trace.
  */
 class JsWebViewContextTimeoutException internal constructor(
     /** The bridge operation that timed out, such as `eval` or `call`. */
     val operation: String,
-) : IllegalStateException("Timed out executing JsWebViewContext")
+) : IllegalStateException("Timed out executing JsWebViewContext") {
+    private var requestDiagnostics: JsWebViewContextTimeoutDiagnostics? = null
+
+    /** A snapshot captured before context cleanup, or null if no request diagnostics were attached. */
+    val diagnostics: JsWebViewContextTimeoutDiagnostics?
+        get() = requestDiagnostics
+
+    internal fun attachDiagnostics(value: JsWebViewContextTimeoutDiagnostics) {
+        requestDiagnostics = value
+    }
+}

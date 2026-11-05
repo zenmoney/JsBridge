@@ -177,8 +177,26 @@ internal class AppleJsWebView(
         disposeWebView(webView)
     }
 
-    override fun initializeRuntime() {
-        evaluateInSession(createJsWebViewRuntimeScript(contextId))
+    override fun initializeRuntime() = initializeRuntime({})
+
+    override fun initializeRuntime(onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit) {
+        onEvaluationEvent(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
+        runOnWebViewThread {
+            if (isClosed) {
+                onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED)
+                return@runOnWebViewThread
+            }
+            onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED)
+            webView.evaluateJavaScript(createJsWebViewRuntimeScript(contextId) + "\n; true;") { result, error ->
+                onEvaluationEvent(
+                    if (error == null && (result as? NSNumber)?.boolValue == true) {
+                        JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED
+                    } else {
+                        JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED
+                    },
+                )
+            }
+        }
     }
 
     override fun evaluateJavaScript(script: String) {
@@ -191,7 +209,14 @@ internal class AppleJsWebView(
     override fun evaluateJavaScript(
         script: String,
         onFailure: (Throwable) -> Unit,
+    ) = evaluateJavaScript(script, {}, onFailure)
+
+    override fun evaluateJavaScript(
+        script: String,
+        onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
+        onFailure: (Throwable) -> Unit,
     ) {
+        onEvaluationEvent(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
         runOnWebViewThread {
             if (isClosed) {
                 onFailure(IllegalStateException("JsWebView is closed"))
@@ -201,7 +226,15 @@ internal class AppleJsWebView(
                 // Keep Script scope: a function wrapper would make plugin var declarations local.
                 "if ($JS_WEB_VIEW_BRIDGE && " +
                     "$JS_WEB_VIEW_BRIDGE.sessionId === $contextId) { $script\n; true; } else { false; }"
+            onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED)
             webView.evaluateJavaScript(guardedScript) { result, error ->
+                onEvaluationEvent(
+                    if (error == null && (result as? NSNumber)?.boolValue == true) {
+                        JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED
+                    } else {
+                        JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED
+                    },
+                )
                 when {
                     error != null -> {
                         onFailure(IllegalStateException(error.localizedDescription))

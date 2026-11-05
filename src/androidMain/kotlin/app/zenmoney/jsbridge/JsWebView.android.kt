@@ -171,8 +171,26 @@ private class AndroidJsWebView(
         }
     }
 
-    override fun initializeRuntime() {
-        evaluateInSession(createJsWebViewRuntimeScript(session.id))
+    override fun initializeRuntime() = initializeRuntime({})
+
+    override fun initializeRuntime(onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit) {
+        onEvaluationEvent(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
+        AndroidMainThread.dispatch {
+            if (isClosed || nativeBridge.session !== session) {
+                onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED)
+                return@dispatch
+            }
+            onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED)
+            webView.evaluateJavascript(createJsWebViewRuntimeScript(session.id) + "\n; true;") { result ->
+                onEvaluationEvent(
+                    if (result == "true") {
+                        JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED
+                    } else {
+                        JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED
+                    },
+                )
+            }
+        }
     }
 
     override fun evaluateJavaScript(script: String) {
@@ -185,7 +203,14 @@ private class AndroidJsWebView(
     override fun evaluateJavaScript(
         script: String,
         onFailure: (Throwable) -> Unit,
+    ) = evaluateJavaScript(script, {}, onFailure)
+
+    override fun evaluateJavaScript(
+        script: String,
+        onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
+        onFailure: (Throwable) -> Unit,
     ) {
+        onEvaluationEvent(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
         AndroidMainThread.dispatch {
             if (isClosed || nativeBridge.session !== session) {
                 onFailure(IllegalStateException("JsWebView is closed"))
@@ -195,7 +220,15 @@ private class AndroidJsWebView(
             val guardedScript =
                 "if ($JS_WEB_VIEW_BRIDGE && " +
                     "$JS_WEB_VIEW_BRIDGE.sessionId === ${session.id}) { $script\n; true; } else { false; }"
+            onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED)
             webView.evaluateJavascript(guardedScript) { result ->
+                onEvaluationEvent(
+                    if (result == "true") {
+                        JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED
+                    } else {
+                        JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED
+                    },
+                )
                 when (result) {
                     "true" -> Unit
                     "false" -> onFailure(JsWebViewContextDetachedException())

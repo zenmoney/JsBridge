@@ -20,6 +20,11 @@ import kotlin.test.assertIs
 import kotlin.test.assertSame
 
 class JsWebViewContextTest : JsWebViewContextBaseTest() {
+    @Test
+    fun reportsRuntimeInstallationAndEvaluationEvents() {
+        assertNativeWebViewEvaluationEvents(createJsWebView(1))
+    }
+
     override fun createContext(): JsContext = JsWebViewContext()
 
     override fun runBrowserTimerTest(block: suspend TestScope.() -> Unit) {
