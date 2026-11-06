@@ -85,7 +85,7 @@ actual sealed class JsContext actual constructor(
 
     internal actual abstract fun closeValue(value: JsValue)
 
-    actual fun invokeOnClose(handler: () -> Unit): DisposableHandle = core.invokeOnClose(handler)
+    actual fun invokeOnClose(handler: (cause: Throwable?) -> Unit): DisposableHandle = core.invokeOnClose(handler)
 
     actual fun closeAsync(): Job = core.closeAsync()
 

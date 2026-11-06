@@ -73,10 +73,19 @@ expect sealed class JsContext(
     internal abstract fun closeValue(value: JsValue)
 
     /**
-     * Registers a thread-safe callback invoked when this context starts closing. The callback is invoked immediately
-     * when the context is already closed and must not access JavaScript values.
+     * Registers a callback invoked once when this context starts closing, before scope and runtime cleanup.
+     * [handler] receives null for ordinary closing, or the original failure that forced this context to close.
+     * The first close fixes the cause; subsequent closing calls do not replace it. A WebView timeout's
+     * diagnostics are populated before notification. Handler and cleanup failures are not the close cause;
+     * they are reported by [closeAsync]'s completion instead.
+     *
+     * Registration and disposal are thread-safe. If closing has already started, [handler] is invoked immediately
+     * on the registering thread with the saved cause. Otherwise, it runs on the thread starting closure. Handlers
+     * must be brief and must not access JavaScript values or block waiting for another thread. Handler failures
+     * do not prevent other handlers or cleanup; exceptions from an immediately invoked late handler propagate
+     * to its registering caller. Disposing a registration cannot cancel a notification already selected for delivery.
      */
-    fun invokeOnClose(handler: () -> Unit): DisposableHandle
+    fun invokeOnClose(handler: (cause: Throwable?) -> Unit): DisposableHandle
 
     /**
      * Marks this context closed, schedules cleanup on its event-loop dispatcher, and returns a job completed after
@@ -370,7 +379,7 @@ internal class JsContextCore(
     }
 
     private class CloseHandler(
-        val handler: () -> Unit,
+        val handler: (Throwable?) -> Unit,
     )
 
     @Suppress("PropertyName")
@@ -382,6 +391,9 @@ internal class JsContextCore(
     private val isCloseCleanupStarted = AtomicInt(0)
     private val closeHandlersLock = Lock()
     private val closeHandlers = linkedSetOf<CloseHandler>()
+
+    // Published with the first transition to closing under closeHandlersLock, and retained for late subscribers.
+    private var closeCause: Throwable? = null
     private val closeHandlerFailure = AtomicReference<Throwable?>(null)
     private val closeJob = Job()
 
@@ -409,24 +421,31 @@ internal class JsContextCore(
             return checkNotNull(_scope) { "JsContext is already closed" }
         }
 
-    fun invokeOnClose(handler: () -> Unit): DisposableHandle {
+    fun invokeOnClose(handler: (Throwable?) -> Unit): DisposableHandle {
         val closeHandler = CloseHandler(handler)
         var invokeImmediately = false
+        var cause: Throwable? = null
         withCloseHandlers { handlers ->
             if (state.load() == STATE_ACTIVE) {
                 handlers += closeHandler
             } else {
                 invokeImmediately = true
+                cause = closeCause
             }
         }
         if (invokeImmediately) {
-            handler()
+            handler(cause)
         }
         return object : DisposableHandle {
             override fun dispose() {
                 withCloseHandlers { handlers -> handlers -= closeHandler }
             }
         }
+    }
+
+    fun closeWithCause(cause: Throwable) {
+        beginClose(cause)
+        context.close()
     }
 
     fun closeAsync(): Job {
@@ -709,22 +728,24 @@ internal class JsContextCore(
         return waiter
     }
 
-    private fun beginClose(): Boolean {
-        if (!state.compareAndSet(STATE_ACTIVE, STATE_NOTIFYING_CLOSE)) {
-            return false
-        }
+    private fun beginClose(cause: Throwable? = null): Boolean {
         val handlers =
             withCloseHandlers {
+                if (state.load() != STATE_ACTIVE) return false
+                closeCause = cause
+                state.store(STATE_NOTIFYING_CLOSE)
                 it.toList().also { closeHandlers -> it.clear() }
             }
         var failure: Throwable? = null
         handlers.forEach { closeHandler ->
             try {
-                closeHandler.handler()
+                closeHandler.handler(cause)
             } catch (e: Throwable) {
+                // Rethrowing the close cause does not introduce a new notification/cleanup failure.
+                if (e === cause) return@forEach
                 if (failure == null) {
                     failure = e
-                } else {
+                } else if (failure !== e) {
                     failure.addSuppressed(e)
                 }
             }

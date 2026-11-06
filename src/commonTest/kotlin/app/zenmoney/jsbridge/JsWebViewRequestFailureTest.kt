@@ -1,5 +1,6 @@
 package app.zenmoney.jsbridge
 
+import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -10,6 +11,22 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class JsWebViewRequestFailureTest {
+    private val observed = mutableListOf<Pair<JsWebViewContext, Throwable?>>()
+
+    private fun createContext(webView: JsWebView): JsWebViewContext =
+        JsWebViewContext(webView).also { context ->
+            context.invokeOnClose { error -> observed += context to error }
+        }
+
+    private fun assertObservedFailure(
+        context: JsWebViewContext,
+        error: Throwable?,
+    ) {
+        assertEquals(1, observed.size)
+        assertSame(context, observed.single().first)
+        assertSame(error, observed.single().second)
+    }
+
     @Test
     fun missingReplyClosesContextAndIgnoresLateCallbacks() {
         // [model] A submitted request with no reply invalidates its context; late callbacks cannot revive it.
@@ -28,7 +45,14 @@ class JsWebViewRequestFailureTest {
                     onPreparationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
                 }
             }
-        JsWebViewContext(webView).use { context ->
+        createContext(webView).use { context ->
+            val events = mutableListOf<String>()
+            var reportedDiagnostics: JsWebViewContextTimeoutDiagnostics? = null
+            context.invokeOnClose { error ->
+                reportedDiagnostics = (error as? JsWebViewContextTimeoutException)?.diagnostics
+                events += "failure"
+            }
+            context.invokeOnClose { events += "close" }
             val failure =
                 assertFailsWith<JsWebViewContextTimeoutException> {
                     context.evaluateScript("globalThis.token = 'private-test-value'; 42")
@@ -36,6 +60,8 @@ class JsWebViewRequestFailureTest {
             assertEquals("Timed out executing JsWebViewContext", failure.message)
             assertEquals("eval", failure.operation)
             val diagnostics = assertNotNull(failure.diagnostics)
+            assertSame(diagnostics, reportedDiagnostics)
+            assertEquals(listOf("failure", "close"), events)
             assertEquals(context.id, diagnostics.contextId)
             assertEquals(1, diagnostics.requestId)
             assertEquals("script-execution", diagnostics.phase)
@@ -50,6 +76,7 @@ class JsWebViewRequestFailureTest {
             checkNotNull(lateFailure).invoke(IllegalStateException("Late native failure"))
             assertFailsWith<IllegalStateException> { context.evaluateScript("43") }
             assertEquals(1, executions)
+            assertObservedFailure(context, failure)
         }
     }
 
@@ -58,10 +85,11 @@ class JsWebViewRequestFailureTest {
         // [model] Failure to report an exception to JavaScript must retain the original native exception.
         val original = IllegalArgumentException("Original callback failure")
         val webView = FailureReportingWebView { _, _ -> reportEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED) }
-        JsWebViewContext(webView).use { context ->
+        createContext(webView).use { context ->
             val failure = assertFailsWith<IllegalArgumentException> { context.createError(original) }
             assertSame(original, failure)
             val timeout = assertIs<JsWebViewContextTimeoutException>(failure.suppressedExceptions.single())
+            assertObservedFailure(context, timeout)
             assertEquals("Timed out executing JsWebViewContext", timeout.message)
             assertEquals("eval", timeout.operation)
             val diagnostics = assertNotNull(timeout.diagnostics)
@@ -78,11 +106,195 @@ class JsWebViewRequestFailureTest {
     fun closedContextPreservesOriginalFailureWithoutSubmittingScript() {
         // [model] Reporting a native failure after closure must not submit another WebView request.
         val original = IllegalArgumentException("Original callback failure")
-        val context = JsWebViewContext(FailureReportingWebView { _, _ -> error("Unexpected script submission") })
+        val context = createContext(FailureReportingWebView { _, _ -> error("Unexpected script submission") })
         context.close()
         assertSame(original, assertFailsWith<IllegalArgumentException> { context.createError(original) })
         assertTrue(original.suppressedExceptions.isEmpty())
+        assertObservedFailure(context, null)
     }
+
+    @Test
+    fun explicitCloseAsyncReportsNullCauseEvenWhenCleanupFails() =
+        runTest {
+            val teardown = IllegalArgumentException("WebView disposal failed")
+            val webView = FailureReportingWebView(closeFailure = teardown) { script, _ -> reply(script, 42) }
+            createContext(webView).use { context ->
+                context.evaluateScript("42").close()
+                var cleanupFailure: Throwable? = null
+                val closing = context.closeAsync()
+                closing.invokeOnCompletion { cleanupFailure = it }
+                closing.join()
+
+                assertSame(teardown, cleanupFailure)
+                assertTrue(context.isClosed)
+                assertTrue(webView.closed)
+                assertObservedFailure(context, null)
+                val lateCauses = mutableListOf<Throwable?>()
+                context.invokeOnClose { lateCauses += it }
+                assertEquals(listOf<Throwable?>(null), lateCauses)
+            }
+        }
+
+    @Test
+    fun observerFailureDoesNotReplaceRequestFailureOrPreventCleanup() {
+        val original = IllegalStateException("Native execution failed")
+        val observerFailure = IllegalArgumentException("Reporter failed")
+        val teardown = IllegalArgumentException("WebView disposal failed")
+        val webView = FailureReportingWebView(closeFailure = teardown) { _, onFailure -> onFailure(original) }
+        createContext(webView).use { context ->
+            context.invokeOnClose { throw observerFailure }
+            var laterHandlerCalled = false
+            context.invokeOnClose { laterHandlerCalled = true }
+            assertSame(original, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
+            assertObservedFailure(context, original)
+            assertEquals(listOf(observerFailure), original.suppressedExceptions)
+            assertEquals(listOf(teardown), observerFailure.suppressedExceptions)
+            var cleanupFailure: Throwable? = null
+            context.closeAsync().invokeOnCompletion { cleanupFailure = it }
+            assertSame(observerFailure, cleanupFailure)
+            assertTrue(laterHandlerCalled)
+            assertTrue(context.isClosed)
+            assertTrue(webView.closed)
+        }
+    }
+
+    @Test
+    fun observerCanCloseContextWithoutRepeatedNotificationOrSelfSuppression() {
+        val original = IllegalStateException("Native execution failed")
+        val webView = FailureReportingWebView { _, onFailure -> onFailure(original) }
+        createContext(webView).use { context ->
+            context.invokeOnClose { error ->
+                context.close()
+                throw checkNotNull(error)
+            }
+            assertSame(original, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
+            assertObservedFailure(context, original)
+            assertTrue(original.suppressedExceptions.isEmpty())
+            assertTrue(context.isClosed)
+            assertTrue(webView.closed)
+        }
+    }
+
+    @Test
+    fun disposingObserverDoesNotPreventFailureCleanup() {
+        val original = IllegalStateException("Native execution failed")
+        val webView = FailureReportingWebView { _, onFailure -> onFailure(original) }
+        JsWebViewContext(webView).use { context ->
+            val registration = context.invokeOnClose { error -> observed += context to error }
+            registration.dispose()
+            registration.dispose()
+            assertSame(original, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
+            assertTrue(observed.isEmpty())
+            assertTrue(context.isClosed)
+            assertTrue(webView.closed)
+        }
+    }
+
+    @Test
+    fun disposingOneRegistrationKeepsAnotherForTheSameHandler() {
+        val failure = IllegalStateException("Native execution failed")
+        val webView = FailureReportingWebView { _, onFailure -> onFailure(failure) }
+        JsWebViewContext(webView).use { context ->
+            val handler: (Throwable?) -> Unit = { error -> observed += context to error }
+            val first = context.invokeOnClose(handler)
+            val second = context.invokeOnClose(handler)
+            first.dispose()
+            first.dispose()
+
+            assertSame(failure, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
+            assertObservedFailure(context, failure)
+            second.dispose()
+        }
+    }
+
+    @Test
+    fun subscriptionsOnlyObserveTheirOwnContext() {
+        val firstFailure = IllegalStateException("First context failed")
+        val secondFailure = IllegalStateException("Second context failed")
+        val firstWebView = FailureReportingWebView { _, onFailure -> onFailure(firstFailure) }
+        val secondWebView = FailureReportingWebView { _, onFailure -> onFailure(secondFailure) }
+        val firstObserved = mutableListOf<Throwable?>()
+        val secondObserved = mutableListOf<Throwable?>()
+        JsWebViewContext(firstWebView).use { first ->
+            JsWebViewContext(secondWebView).use { second ->
+                first.invokeOnClose { firstObserved += it }
+                second.invokeOnClose { secondObserved += it }
+
+                assertSame(firstFailure, assertFailsWith<IllegalStateException> { first.evaluateScript("42") })
+                assertSame(firstFailure, firstObserved.single())
+                assertTrue(secondObserved.isEmpty())
+                assertFalse(second.isClosed)
+
+                assertSame(secondFailure, assertFailsWith<IllegalStateException> { second.evaluateScript("42") })
+                assertSame(secondFailure, secondObserved.single())
+                assertEquals(1, firstObserved.size)
+            }
+        }
+    }
+
+    @Test
+    fun lateSubscriptionsReceiveOriginalCauseAfterRepeatedClosing() {
+        val failure = IllegalStateException("Native execution failed")
+        val webView = FailureReportingWebView { _, onFailure -> onFailure(failure) }
+        createContext(webView).use { context ->
+            assertSame(failure, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
+            context.close()
+            context.core.closeWithCause(IllegalArgumentException("Later failure"))
+            val cleanup = context.closeAsync()
+            assertTrue(cleanup.isCompleted)
+            assertFalse(cleanup.isCancelled)
+            val lateCauses = mutableListOf<Throwable?>()
+            val registration = context.invokeOnClose { lateCauses += it }
+            context.close()
+
+            assertSame(failure, lateCauses.single())
+            assertObservedFailure(context, failure)
+            registration.dispose()
+        }
+    }
+
+    @Test
+    fun timeoutInNativePromiseIsReportedBeforeItsScopeIsClosed() =
+        runTest {
+            val webView =
+                FailureReportingWebView { script, _ ->
+                    if (script.contains("""dispatch(["p",""")) {
+                        val requestId = checkNotNull(Regex(""",(\d+)\);$""").find(script)).groupValues[1]
+                        onMessage("""["p",0,["h",8589934594],["h",8589934595]]""")
+                        onMessage("""["r",$requestId,["h",12884901889]]""")
+                    }
+                    // Leave the promise body's eval request unanswered to trigger a real timeout.
+                }
+            val eventLoop = JsEventLoop(coroutineContext)
+            createContext(webView).use { context ->
+                // The protocol fake needs native coroutine dispatch, not the JS attachment script.
+                context.core.eventLoop = eventLoop
+                var promiseScope: JsPromiseScope? = null
+                var scopeWasAliveAtNotification = false
+                context.invokeOnClose {
+                    scopeWasAliveAtNotification = promiseScope?._context === context
+                }
+                try {
+                    jsScoped(context) {
+                        JsPromise {
+                            promiseScope = this
+                            eval("42")
+                        }.escape()
+                    }
+                    testScheduler.runCurrent()
+
+                    assertSame(context, observed.single().first)
+                    val timeout = assertIs<JsWebViewContextTimeoutException>(observed.single().second)
+                    assertNotNull(timeout.diagnostics)
+                    assertTrue(scopeWasAliveAtNotification)
+                    assertTrue(context.isClosed)
+                    assertTrue(webView.closed)
+                } finally {
+                    eventLoop.cancel()
+                    testScheduler.runCurrent()
+                }
+            }
+        }
 
     @Test
     fun closeFailureDoesNotReplaceRequestFailure() {
@@ -90,9 +302,10 @@ class JsWebViewRequestFailureTest {
         val original = IllegalStateException("Native execution failed")
         val teardown = IllegalArgumentException("WebView disposal failed")
         val webView = FailureReportingWebView(closeFailure = teardown) { _, onFailure -> onFailure(original) }
-        JsWebViewContext(webView).use { context ->
+        createContext(webView).use { context ->
             assertSame(original, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
             assertSame(teardown, original.suppressedExceptions.single())
+            assertObservedFailure(context, original)
             assertTrue(context.isClosed)
             assertTrue(webView.closed)
         }
@@ -110,8 +323,9 @@ class JsWebViewRequestFailureTest {
                     onMessage("""["x",$requestId,"prepared"]""")
                 }
             }
-        JsWebViewContext(webView).use { context ->
+        createContext(webView).use { context ->
             assertSame(failure, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
+            assertObservedFailure(context, failure)
             assertTrue(context.isClosed)
         }
     }
@@ -133,10 +347,11 @@ class JsWebViewRequestFailureTest {
                     onMessage("""["x",1,"prepared"]""")
                 }
             }
-        JsWebViewContext(webView).use { context ->
+        createContext(webView).use { context ->
             assertEquals(42, context.evaluateScript("42").use { it.int })
             assertEquals(1, executions)
             assertFalse(context.isClosed)
+            assertTrue(observed.isEmpty())
         }
     }
 
@@ -144,8 +359,9 @@ class JsWebViewRequestFailureTest {
     fun nativeExecutionFailureCompletesItsRequestAndClosesTheContext() {
         val failure = IllegalStateException("Native evaluation failed")
         val webView = FailureReportingWebView { _, onFailure -> onFailure(failure) }
-        JsWebViewContext(webView).use { context ->
+        createContext(webView).use { context ->
             assertSame(failure, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
+            assertObservedFailure(context, failure)
             assertTrue(context.isClosed)
             assertTrue(webView.closed)
         }
@@ -155,8 +371,9 @@ class JsWebViewRequestFailureTest {
     fun nativeFailureOriginClosesContextRegardlessOfExceptionType() {
         val failure = JsException("Failure reported by the native callback")
         val webView = FailureReportingWebView { _, onFailure -> onFailure(failure) }
-        JsWebViewContext(webView).use { context ->
+        createContext(webView).use { context ->
             assertSame(failure, assertFailsWith<JsException> { context.evaluateScript("42") })
+            assertObservedFailure(context, failure)
             assertTrue(context.isClosed)
             assertTrue(webView.closed)
         }
@@ -171,12 +388,13 @@ class JsWebViewRequestFailureTest {
                 if (failSubmission) throw failure
                 reply(script, 43)
             }
-        JsWebViewContext(webView).use { context ->
+        createContext(webView).use { context ->
             assertSame(failure, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
             assertFalse(context.isClosed)
             assertFalse(webView.closed)
             failSubmission = false
             assertEquals(43, context.evaluateScript("43").use { it.int })
+            assertTrue(observed.isEmpty())
         }
     }
 
@@ -184,9 +402,10 @@ class JsWebViewRequestFailureTest {
     fun detachedSessionClosesOnlyTheContextWhoseRequestFailed() {
         val failure = JsWebViewContextDetachedException()
         val webView = FailureReportingWebView { _, onFailure -> onFailure(failure) }
-        val context = JsWebViewContext(webView)
+        val context = createContext(webView)
         try {
             assertSame(failure, assertFailsWith<JsWebViewContextDetachedException> { context.evaluateScript("42") })
+            assertObservedFailure(context, failure)
             assertTrue(context.isClosed)
             assertTrue(webView.closed)
         } finally {
@@ -203,11 +422,12 @@ class JsWebViewRequestFailureTest {
                 onFailure(IllegalStateException("Late native execution failure"))
                 onFailure(JsWebViewContextDetachedException())
             }
-        JsWebViewContext(webView).use { context ->
+        createContext(webView).use { context ->
             assertEquals(42, context.evaluateScript("42").use { it.int })
             assertFalse(context.isClosed)
             assertEquals(43, context.evaluateScript("43").use { it.int })
             assertFalse(webView.closed)
+            assertTrue(observed.isEmpty())
         }
     }
 }

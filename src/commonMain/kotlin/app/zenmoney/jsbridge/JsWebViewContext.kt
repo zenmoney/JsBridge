@@ -581,7 +581,7 @@ class JsWebViewContext internal constructor(
             // This runs on the context's dispatcher after completed replies have been decoded.
             if (nativeFailure || error is JsWebViewContextTimeoutException) {
                 try {
-                    close()
+                    core.closeWithCause(error)
                     // Native cleanup may finish later. Keep its failure attached to the original request error.
                     closeAsync().invokeOnCompletion { failure ->
                         if (failure != null && failure !== error) error.addSuppressed(failure)

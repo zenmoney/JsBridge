@@ -25,6 +25,38 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
     protected open fun runBrowserTimerTest(block: suspend TestScope.() -> Unit) = runTest { block() }
 
     @Test
+    fun closeObserverIgnoresJavaScriptErrorsCallbacksAndConversions() =
+        runTestWithEventLoop {
+            val observed = mutableListOf<Throwable?>()
+            val registration = context.invokeOnClose { error -> observed += error }
+            try {
+                assertFailsWith<JsException> { context.evaluateScript("throw new Error('JavaScript only')") }
+                context.createError(IllegalArgumentException("native value")).close()
+                context.globalThis["failCallback"] = JsFunction(context) { error("callback") }
+                context.globalThis["failPromise"] = JsFunction(context) { JsPromise { error("promise") } }
+                context.globalThis["failExecutor"] = JsFunction(context) { JsPromise(context) { _, _ -> error("executor") } }
+                val result =
+                    context.evaluateScript(
+                        """
+                        (async () => {
+                            let caught = 0;
+                            for (const fail of [failCallback, failPromise, failExecutor]) {
+                                try { await fail(); } catch (error) { caught++; }
+                            }
+                            return caught;
+                        })()
+                        """.trimIndent(),
+                    )
+
+                assertEquals(3, withTimeout(5_000) { result.awaitEscaped().int })
+                assertTrue(observed.isEmpty())
+                assertFalse(context.isClosed)
+            } finally {
+                registration.dispose()
+            }
+        }
+
+    @Test
     fun evaluatesScriptsWithAValueTransformInTheProvidedScope() {
         val webViewContext = assertIs<JsWebViewContext>(context)
         val result =

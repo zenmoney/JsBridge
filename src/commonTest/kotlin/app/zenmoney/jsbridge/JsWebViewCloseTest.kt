@@ -6,6 +6,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -34,6 +35,8 @@ class JsWebViewCloseTest {
     fun closeAsyncReportsDeferredCleanupFailure() {
         val webView = DeferredCloseWebView()
         val context = initializedContext(webView)
+        val causes = mutableListOf<Throwable?>()
+        context.invokeOnClose { causes += it }
         val completion = context.closeAsync()
         val failure = IllegalStateException("Native cleanup failed")
         var reported: Throwable? = null
@@ -47,6 +50,8 @@ class JsWebViewCloseTest {
         var repeated: Throwable? = null
         context.closeAsync().invokeOnCompletion { repeated = it }
         assertSame(failure, repeated)
+        context.invokeOnClose { causes += it }
+        assertEquals(listOf<Throwable?>(null, null), causes)
     }
 
     @Test
@@ -55,14 +60,47 @@ class JsWebViewCloseTest {
         val context = initializedContext(webView)
         val requestFailure = IllegalArgumentException("Native request failed")
         val cleanupFailure = IllegalStateException("Native cleanup failed")
+        val causes = mutableListOf<Throwable?>()
+        context.invokeOnClose { causes += it }
         webView.requestFailure = requestFailure
         assertSame(requestFailure, assertFailsWith<IllegalArgumentException> { context.evaluateScript("43") })
         assertTrue(context.isClosed)
         assertTrue(requestFailure.suppressedExceptions.isEmpty())
+        assertSame(requestFailure, causes.single())
+        var reportedCleanup: Throwable? = null
+        val completion = context.closeAsync()
+        completion.invokeOnCompletion { reportedCleanup = it }
+        assertFalse(completion.isCompleted)
 
         webView.cleanup.completeExceptionally(cleanupFailure)
 
         assertSame(cleanupFailure, requestFailure.suppressedExceptions.single())
+        assertSame(cleanupFailure, reportedCleanup)
+        context.invokeOnClose { causes += it }
+        assertEquals(listOf<Throwable?>(requestFailure, requestFailure), causes)
+    }
+
+    @Test
+    fun successfulDeferredCleanupDoesNotReportTheCloseCauseAsCleanupFailure() {
+        val webView = DeferredCloseWebView()
+        val context = initializedContext(webView)
+        val requestFailure = IllegalArgumentException("Native request failed")
+        webView.requestFailure = requestFailure
+        assertSame(requestFailure, assertFailsWith<IllegalArgumentException> { context.evaluateScript("43") })
+        val completion = context.closeAsync()
+        var cleanupNotified = false
+        var cleanupFailure: Throwable? = requestFailure
+        completion.invokeOnCompletion {
+            cleanupNotified = true
+            cleanupFailure = it
+        }
+        assertFalse(completion.isCompleted)
+
+        webView.cleanup.complete(Unit)
+
+        assertTrue(cleanupNotified)
+        assertNull(cleanupFailure)
+        assertFalse(completion.isCancelled)
     }
 
     @Test

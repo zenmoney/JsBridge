@@ -65,7 +65,11 @@ abstract class JsContextTest {
     fun invokesCloseHandlersOnceAndSupportsDisposal() {
         var invoked = 0
         var disposedInvoked = 0
-        val handler: () -> Unit = { invoked++ }
+        val causes = mutableListOf<Throwable?>()
+        val handler: (Throwable?) -> Unit = {
+            invoked++
+            causes += it
+        }
         context.invokeOnClose(handler)
         context.invokeOnClose(handler).dispose()
         context.invokeOnClose { disposedInvoked++ }.dispose()
@@ -75,10 +79,47 @@ abstract class JsContextTest {
 
         assertEquals(1, invoked)
         assertEquals(0, disposedInvoked)
+        assertEquals(listOf<Throwable?>(null), causes)
 
         var lateInvoked = 0
-        context.invokeOnClose { lateInvoked++ }.dispose()
+        context
+            .invokeOnClose {
+                lateInvoked++
+                causes += it
+            }.dispose()
         assertEquals(1, lateInvoked)
+        assertEquals(listOf<Throwable?>(null, null), causes)
+    }
+
+    @Test
+    fun closeCauseIsAvailableToReentrantAndLateSubscriptions() {
+        val original = IllegalArgumentException("Context failed")
+        val causes = mutableListOf<Throwable?>()
+        var closedAtNotification = false
+        context.invokeOnClose { cause ->
+            causes += cause
+            closedAtNotification = context.isClosed
+            context.invokeOnClose { causes += it }
+            context.core.closeWithCause(IllegalStateException("Reentrant failure"))
+        }
+
+        context.core.closeWithCause(original)
+        context.close()
+        context.invokeOnClose { causes += it }
+
+        assertTrue(closedAtNotification)
+        assertEquals(listOf<Throwable?>(original, original, original), causes)
+    }
+
+    @Test
+    fun ordinaryCloseCauseCannotBeReplacedByLaterFailure() {
+        val causes = mutableListOf<Throwable?>()
+        context.invokeOnClose { causes += it }
+        context.close()
+        context.core.closeWithCause(IllegalStateException("Too late"))
+        context.invokeOnClose { causes += it }
+
+        assertEquals(listOf<Throwable?>(null, null), causes)
     }
 
     @Test
@@ -185,6 +226,33 @@ abstract class JsContextTest {
             closeJob.join()
             eventLoop.cancel()
             eventLoop.run()
+        }
+
+    @Test
+    fun abnormalCloseFailsPendingPromiseAwaitWithOriginalCause() =
+        runTest {
+            val eventLoop = JsEventLoop(coroutineContext).apply { attachTo(context) }
+            try {
+                val promise = context.evaluateScript("new Promise(() => {})")
+                val result =
+                    async(start = CoroutineStart.UNDISPATCHED) {
+                        runCatching { promise.awaitEscaped() }
+                    }
+                val failure = IllegalArgumentException("Context failed")
+
+                context.core.closeWithCause(failure)
+
+                val received = assertIs<IllegalArgumentException>(result.await().exceptionOrNull())
+                assertEquals(failure.message, received.message)
+                // Coroutine stack-trace recovery on JVM may copy the exception, retaining the original as its cause.
+                assertSame(failure, generateSequence<Throwable>(received) { it.cause }.last())
+                val cleanup = context.closeAsync()
+                cleanup.join()
+                assertFalse(cleanup.isCancelled)
+            } finally {
+                eventLoop.cancel()
+                eventLoop.run()
+            }
         }
 
     @Test
