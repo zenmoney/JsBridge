@@ -62,8 +62,28 @@ class JsWebViewContextDetachedException internal constructor() :
 
 internal expect fun createJsWebView(contextId: Int): JsWebView
 
+internal const val JS_WEB_VIEW_REQUEST_TIMEOUT_MILLIS = 10_000L
+
 internal expect class JsWebViewBlockingRequest<T>() {
     fun complete(result: Result<T>)
 
-    fun await(operation: String): T
+    fun awaitResult(timeoutMillis: Long): Result<T>?
+}
+
+internal fun <T> JsWebViewBlockingRequest<T>.await(
+    operation: String,
+    diagnostics: JsWebViewRequestDiagnostics? = null,
+    timeoutMillis: Long = JS_WEB_VIEW_REQUEST_TIMEOUT_MILLIS,
+): T {
+    while (true) {
+        val remaining = diagnostics?.remainingTimeoutMillis(timeoutMillis) ?: timeoutMillis
+        val result = awaitResult(remaining)
+        if (result != null) return result.getOrThrow()
+        // Preparing a script and executing it are separate native evaluations. A wrapping
+        // reply may start execution while this wait is still using the preparation deadline.
+        // Continue waiting for the same request; never submit the JavaScript a second time.
+        if (diagnostics == null || diagnostics.remainingTimeoutMillis(timeoutMillis) == 0L) {
+            throw JsWebViewContextTimeoutException(operation)
+        }
+    }
 }

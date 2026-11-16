@@ -10,6 +10,7 @@ import co.touchlab.stately.concurrency.withLock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.launch
+import kotlin.time.TimeSource
 
 private class JsWebViewThrownError(
     val error: JsWebViewProtocolValue,
@@ -41,13 +42,15 @@ private typealias JsWebViewPendingRequests = MutableIntObjectMap<JsWebViewPendin
  * native disposal; completion does not wait for a renderer acknowledgement.
  */
 class JsWebViewContext internal constructor(
+    private val timeSource: TimeSource = TimeSource.Monotonic,
     createWebView: (contextId: Int) -> JsWebView,
 ) : JsContext(Unit) {
     companion object {}
 
     constructor() : this(createWebView = ::createJsWebView)
 
-    internal constructor(webView: JsWebView) : this(createWebView = { webView })
+    internal constructor(webView: JsWebView, timeSource: TimeSource = TimeSource.Monotonic) :
+        this(timeSource = timeSource, createWebView = { webView })
 
     override val core = JsContextCore(this)
     override var getPlainValueOf: JsScope.(value: JsValue, state: JsPlainValueState) -> Any? = { value, state ->
@@ -140,14 +143,15 @@ class JsWebViewContext internal constructor(
                 ) {
                     // The page only parses the source. The native WebView compiles and executes it,
                     // so CSP never needs to permit eval or Function in the page.
-                    val onEvaluationEvent =
-                        withPendingRequests {
-                            val request = it[requestId] ?: return@withPendingRequests null
-                            if (request.evaluationStarted) return@withPendingRequests null
-                            request.evaluationStarted = true
-                            request.diagnostics.beginEvaluation(JsWebViewRequestPhase.SCRIPT_EXECUTION, wrappedScript.length)
-                        } ?: return
                     try {
+                        val onEvaluationEvent =
+                            withPendingRequests {
+                                val request = it[requestId] ?: return@withPendingRequests null
+                                if (request.evaluationStarted) return@withPendingRequests null
+                                request.diagnostics.beginScriptExecution(wrappedScript.length).also {
+                                    request.evaluationStarted = true
+                                }
+                            } ?: return
                         webView?.evaluateJavaScript(wrappedScript, onEvaluationEvent) { error ->
                             completeRequest(requestId, Result.failure(error), nativeFailure = true)
                         }
@@ -564,7 +568,7 @@ class JsWebViewContext internal constructor(
     ): JsWebViewProtocolValue {
         drainDeallocatedHandles()
         val request = JsWebViewBlockingRequest<JsWebViewProtocolValue>()
-        val diagnostics = JsWebViewRequestDiagnostics(this.id, operation, runtimeDiagnostics)
+        val diagnostics = JsWebViewRequestDiagnostics(this.id, operation, runtimeDiagnostics, timeSource)
         var nativeFailure = false
         val id =
             executeWebViewMessage(message, diagnostics) { result, failedNativeExecution ->
@@ -573,7 +577,7 @@ class JsWebViewContext internal constructor(
                 request.complete(result)
             }
         try {
-            return request.await(operation)
+            return request.await(operation, diagnostics)
         } catch (error: Throwable) {
             if (error is JsWebViewContextTimeoutException) error.attachDiagnostics(diagnostics.snapshot(id))
             // A timeout or native failure leaves execution and refcounts uncertain. Retire the

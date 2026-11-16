@@ -9,8 +9,43 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TestTimeSource
 
 class JsWebViewRequestFailureTest {
+    @Test
+    fun expiredPreparationClosesContextWithoutExecutingLateWrappedScript() {
+        val clock = TestTimeSource()
+        var executions = 0
+        val webView =
+            FailureReportingWebView { script, _ ->
+                if (script == "prepared") {
+                    executions++
+                    onMessage("""["r",1,42]""")
+                } else {
+                    // Model a suspended waiter: the native reply is delivered before await can run.
+                    clock += 10_000.milliseconds
+                    onMessage("""["x",1,"prepared"]""")
+                    onMessage("""["x",1,"prepared"]""")
+                    onMessage("""["r",1,42]""")
+                }
+            }
+        JsWebViewContext(webView, clock).use { context ->
+            var observedFailure: Throwable? = null
+            context.invokeOnClose { observedFailure = it }
+
+            val failure = assertFailsWith<JsWebViewContextTimeoutException> { context.evaluateScript("42") }
+
+            assertSame(failure, observedFailure)
+            val diagnostics = assertNotNull(failure.diagnostics)
+            assertEquals("script-preparation", diagnostics.phase)
+            assertEquals(10_000, diagnostics.phaseElapsedMs)
+            assertEquals(0, executions)
+            assertTrue(context.isClosed)
+            assertTrue(webView.closed)
+        }
+    }
+
     private val observed = mutableListOf<Pair<JsWebViewContext, Throwable?>>()
 
     private fun createContext(webView: JsWebView): JsWebViewContext =

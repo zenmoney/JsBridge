@@ -43,39 +43,61 @@ internal class JsWebViewRequestDiagnostics(
     private val contextId: Int,
     private val operation: String,
     private val runtimeInstallation: JsWebViewEvaluationDiagnostics,
+    private val timeSource: TimeSource = TimeSource.Monotonic,
 ) {
     private class Evaluation(
         val phase: JsWebViewRequestPhase,
         val scriptChars: Int,
+        timeSource: TimeSource,
     ) {
-        val phaseStartedAt = TimeSource.Monotonic.markNow()
+        val phaseStartedAt = timeSource.markNow()
         val diagnostics = JsWebViewEvaluationDiagnostics()
     }
 
     private val lock = Lock()
-    private val requestStartedAt = TimeSource.Monotonic.markNow()
-    private var evaluation = Evaluation(JsWebViewRequestPhase.CONTEXT_INITIALIZATION, 0)
+    private val requestStartedAt = timeSource.markNow()
+    private var evaluation = Evaluation(JsWebViewRequestPhase.CONTEXT_INITIALIZATION, 0, timeSource)
 
     fun beginRequest(scriptChars: Int): (JsWebViewEvaluationEvent) -> Unit =
-        beginEvaluation(
-            if (operation == "eval") {
-                JsWebViewRequestPhase.SCRIPT_PREPARATION
-            } else {
-                JsWebViewRequestPhase.BRIDGE_COMMAND
-            },
-            scriptChars,
-        )
+        lock.withLock {
+            beginEvaluation(
+                if (operation == "eval") {
+                    JsWebViewRequestPhase.SCRIPT_PREPARATION
+                } else {
+                    JsWebViewRequestPhase.BRIDGE_COMMAND
+                },
+                scriptChars,
+            )
+        }
 
-    fun beginEvaluation(
+    fun beginScriptExecution(
+        scriptChars: Int,
+        timeoutMillis: Long = JS_WEB_VIEW_REQUEST_TIMEOUT_MILLIS,
+    ): (JsWebViewEvaluationEvent) -> Unit =
+        lock.withLock {
+            // The waiting thread may still be suspended when a late wrapping reply arrives.
+            // Do not revive an expired preparation or execute its script as a side effect.
+            if (evaluation.phaseStartedAt.elapsedNow().inWholeMilliseconds >= timeoutMillis) {
+                throw JsWebViewContextTimeoutException(operation)
+            }
+            beginEvaluation(JsWebViewRequestPhase.SCRIPT_EXECUTION, scriptChars)
+        }
+
+    private fun beginEvaluation(
         phase: JsWebViewRequestPhase,
         scriptChars: Int,
     ): (JsWebViewEvaluationEvent) -> Unit {
-        val next = Evaluation(phase, scriptChars)
+        val next = Evaluation(phase, scriptChars, timeSource)
         next.diagnostics.record(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
-        lock.withLock { evaluation = next }
+        evaluation = next
         // Each native evaluation owns its observer. A late wrapping callback cannot overwrite the execution phase's last event.
         return next.diagnostics::record
     }
+
+    fun remainingTimeoutMillis(timeoutMillis: Long): Long =
+        lock.withLock {
+            (timeoutMillis - evaluation.phaseStartedAt.elapsedNow().inWholeMilliseconds).coerceAtLeast(0)
+        }
 
     fun snapshot(requestId: Int): JsWebViewContextTimeoutDiagnostics {
         val current = lock.withLock { evaluation }

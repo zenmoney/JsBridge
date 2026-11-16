@@ -7,7 +7,6 @@ import kotlinx.coroutines.completeWith
 import platform.CoreFoundation.CFRunLoopRunInMode
 import platform.CoreFoundation.kCFRunLoopDefaultMode
 import platform.CoreGraphics.CGRectMake
-import platform.Foundation.NSDate
 import platform.Foundation.NSNumber
 import platform.Foundation.NSString
 import platform.Foundation.NSThread
@@ -26,6 +25,8 @@ import platform.darwin.dispatch_semaphore_wait
 import platform.darwin.dispatch_sync
 import platform.darwin.dispatch_time
 import kotlin.concurrent.Volatile
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 
 private val pendingWebViewCleanups = JsWebViewDeferredCleanup<WKWebView>()
 
@@ -92,19 +93,19 @@ internal actual class JsWebViewBlockingRequest<T> {
         dispatch_semaphore_signal(semaphore)
     }
 
-    actual fun await(operation: String): T {
+    actual fun awaitResult(timeoutMillis: Long): Result<T>? {
         if (!NSThread.isMainThread()) {
-            if (dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 10_000_000_000L)) != 0L) {
-                throw JsWebViewContextTimeoutException(operation)
+            if (dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, timeoutMillis * 1_000_000L)) != 0L) {
+                return null
             }
-            return checkNotNull(result).getOrThrow()
+            return checkNotNull(result)
         }
 
-        val deadline = NSDate().timeIntervalSinceReferenceDate + 10.0
+        val deadline = TimeSource.Monotonic.markNow() + timeoutMillis.milliseconds
         while (true) {
-            result?.let { return it.getOrThrow() }
-            if (NSDate().timeIntervalSinceReferenceDate >= deadline) {
-                throw JsWebViewContextTimeoutException(operation)
+            result?.let { return it }
+            if (deadline.hasPassedNow()) {
+                return null
             }
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.001, true)
         }

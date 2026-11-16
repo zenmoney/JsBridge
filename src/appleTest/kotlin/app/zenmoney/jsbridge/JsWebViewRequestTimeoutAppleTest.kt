@@ -1,0 +1,50 @@
+package app.zenmoney.jsbridge
+
+import platform.Foundation.NSThread
+import platform.darwin.DISPATCH_TIME_NOW
+import platform.darwin.dispatch_after
+import platform.darwin.dispatch_async
+import platform.darwin.dispatch_get_main_queue
+import platform.darwin.dispatch_queue_create
+import platform.darwin.dispatch_time
+import kotlin.test.Test
+import kotlin.test.assertTrue
+
+class JsWebViewRequestTimeoutAppleTest {
+    @Test
+    fun mainThreadKeepsProcessingRepliesAfterPhaseChange() {
+        assertTrue(NSThread.isMainThread())
+        assertPhaseRenewal()
+    }
+
+    @Test
+    fun backgroundThreadCanContinueWaitingAfterPhaseChange() {
+        onBackground { assertPhaseRenewal() }
+    }
+
+    @Test
+    fun backgroundThreadPreservesCompletedResultsAndTimesOutMissingReplies() {
+        onBackground {
+            JsWebViewBlockingRequestTest().apply {
+                completedNullableResultIsAvailableWithNoTimeRemaining()
+                completedFailureIsPreservedWithNoTimeRemaining()
+                cancellationResultIsNotMistakenForAnExpiredWait()
+                absentReplyStillTimesOut()
+            }
+        }
+    }
+
+    private fun assertPhaseRenewal() {
+        assertWebViewRequestPhaseRenewal { delay, action ->
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * 1_000_000), dispatch_get_main_queue()) { action() }
+        }
+    }
+
+    private fun onBackground(block: () -> Unit) {
+        val completed = JsWebViewBlockingRequest<Unit>()
+        dispatch_async(dispatch_queue_create("app.zenmoney.jsbridge.request.timeout.test", null)) {
+            completed.complete(runCatching(block))
+        }
+        completed.await("background request timeout test")
+    }
+}

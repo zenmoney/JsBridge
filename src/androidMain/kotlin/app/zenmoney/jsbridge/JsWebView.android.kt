@@ -70,34 +70,32 @@ private fun createWebView(context: Context): WebView {
 
 internal actual class JsWebViewBlockingRequest<T> {
     private val latch = CountDownLatch(1)
-    private val completion = CompletableDeferred<T>()
+    private val completion = CompletableDeferred<Unit>()
     private var result: Result<T>? = null
 
     actual fun complete(result: Result<T>) {
         this.result = result
-        completion.completeWith(result)
+        completion.complete(Unit)
         latch.countDown()
     }
 
-    actual fun await(operation: String): T {
+    actual fun awaitResult(timeoutMillis: Long): Result<T>? {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             // Preparing a script replies on WebView's bridge thread and queues native execution
             // back to main. Keep processing bridge tasks while this synchronous API waits.
             return AndroidMainThread.runBlocking {
-                if (withTimeoutOrNull(10_000) {
+                if (completion.isCompleted) return@runBlocking checkNotNull(result)
+                if (withTimeoutOrNull(timeoutMillis) {
                         completion.await()
                         true
                     } != true
                 ) {
-                    throw JsWebViewContextTimeoutException(operation)
+                    return@runBlocking null
                 }
-                completion.getCompleted()
+                checkNotNull(result)
             }
         }
-        if (!latch.await(10, TimeUnit.SECONDS)) {
-            throw JsWebViewContextTimeoutException(operation)
-        }
-        return checkNotNull(result).getOrThrow()
+        return if (latch.await(timeoutMillis, TimeUnit.MILLISECONDS)) checkNotNull(result) else null
     }
 }
 

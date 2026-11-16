@@ -5,8 +5,62 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TestTimeSource
 
 class JsWebViewRequestDiagnosticsTest {
+    @Test
+    fun expiredPreparationCannotStartExecutionOrResetItsDeadline() {
+        for (elapsed in listOf(10_000, 10_001, 150_000)) {
+            val clock = TestTimeSource()
+            val diagnostics = JsWebViewRequestDiagnostics(7, "eval", JsWebViewEvaluationDiagnostics(), clock)
+            diagnostics.beginRequest(2_000_000)
+            clock += elapsed.milliseconds
+
+            val failure = assertFailsWith<JsWebViewContextTimeoutException> { diagnostics.beginScriptExecution(100) }
+
+            assertEquals("eval", failure.operation)
+            assertEquals(0, diagnostics.remainingTimeoutMillis(10_000))
+            assertEquals("script-preparation", diagnostics.snapshot(1).phase)
+            assertEquals(2_000_000, diagnostics.snapshot(1).scriptChars)
+        }
+    }
+
+    @Test
+    fun scriptExecutionGetsItsOwnBoundedTimeout() {
+        val clock = TestTimeSource()
+        val diagnostics = JsWebViewRequestDiagnostics(7, "eval", JsWebViewEvaluationDiagnostics(), clock)
+        val preparationEvent = diagnostics.beginRequest(2_000_000)
+        clock += 9_400.milliseconds
+        assertEquals(600, diagnostics.remainingTimeoutMillis(10_000))
+
+        val executionEvent = diagnostics.beginScriptExecution(2_000_000)
+        assertEquals(10_000, diagnostics.remainingTimeoutMillis(10_000))
+        clock += 700.milliseconds
+        assertEquals(9_300, diagnostics.remainingTimeoutMillis(10_000))
+
+        // Native acknowledgements, including a late preparation callback, do not extend the deadline.
+        preparationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
+        executionEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
+        assertEquals(9_300, diagnostics.remainingTimeoutMillis(10_000))
+        clock += 9_300.milliseconds
+        assertEquals(0, diagnostics.remainingTimeoutMillis(10_000))
+        clock += 1.milliseconds
+        assertEquals(0, diagnostics.remainingTimeoutMillis(10_000))
+    }
+
+    @Test
+    fun bridgeCommandsKeepTheirOriginalTimeout() {
+        val clock = TestTimeSource()
+        val diagnostics = JsWebViewRequestDiagnostics(7, "call", JsWebViewEvaluationDiagnostics(), clock)
+        val onEvent = diagnostics.beginRequest(205)
+        clock += 9_999.milliseconds
+        onEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
+        assertEquals(1, diagnostics.remainingTimeoutMillis(10_000))
+        clock += 1.milliseconds
+        assertEquals(0, diagnostics.remainingTimeoutMillis(10_000))
+    }
+
     @Test
     fun distinguishesMainQueueNativeExecutionAndMissingBridgeReply() {
         // [model] Timeout diagnostics distinguish waiting for Main from an outstanding native or protocol reply.
@@ -54,7 +108,7 @@ class JsWebViewRequestDiagnosticsTest {
         // [model] Native completion may arrive after the wrapping protocol reply already started execution.
         val diagnostics = JsWebViewRequestDiagnostics(7, "eval", JsWebViewEvaluationDiagnostics())
         val onPreparationEvent = diagnostics.beginRequest(120)
-        val onExecutionEvent = diagnostics.beginEvaluation(JsWebViewRequestPhase.SCRIPT_EXECUTION, 150)
+        val onExecutionEvent = diagnostics.beginScriptExecution(150)
         onPreparationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
         val queued = diagnostics.snapshot(2)
         assertEquals("script-execution", queued.phase)
