@@ -1,20 +1,17 @@
 package app.zenmoney.jsbridge
 
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 internal actual fun createJsWebView(contextId: Int): JsWebView =
     throw UnsupportedOperationException("JsWebViewContext is not available on JVM")
 
-internal actual class JsWebViewBlockingRequest<T> {
-    private val latch = CountDownLatch(1)
-    private var result: Result<T>? = null
+internal actual class JsWebViewRequestSignal {
+    private val semaphore = Semaphore(0)
 
-    actual fun complete(result: Result<T>) {
-        this.result = result
-        latch.countDown()
+    actual fun signal() = semaphore.release()
+
+    actual fun await(timeoutMillis: Long) {
+        semaphore.tryAcquire(timeoutMillis, TimeUnit.MILLISECONDS)
     }
-
-    actual fun awaitResult(timeoutMillis: Long): Result<T>? =
-        if (latch.await(timeoutMillis, TimeUnit.MILLISECONDS)) checkNotNull(result) else null
 }

@@ -28,12 +28,12 @@ class JsWebViewContextTest : JsWebViewContextBaseTest() {
     override fun createContext(): JsContext = JsWebViewContext()
 
     override fun runBrowserTimerTest(block: suspend TestScope.() -> Unit) {
-        val request = JsWebViewBlockingRequest<Unit>()
+        val request = createTestWebViewRequest<Unit>("browser timer test with active main run loop")
         val queue = dispatch_queue_create("app.zenmoney.jsbridge.browser.timers.test", null)
         dispatch_async(queue) {
             request.complete(runCatching { super.runBrowserTimerTest(block) })
         }
-        request.await("browser timer test with active main run loop")
+        request.await()
     }
 
     override fun runAsyncRuntimeTest(block: suspend CoroutineScope.() -> Unit) {
@@ -53,7 +53,7 @@ class JsWebViewContextTest : JsWebViewContextBaseTest() {
     @OptIn(ExperimentalForeignApi::class)
     fun executesOnPageWithStrictCsp() {
         val webView = WKWebView(CGRectMake(0.0, 0.0, 0.0, 0.0), WKWebViewConfiguration())
-        val loaded = JsWebViewBlockingRequest<Unit>()
+        val loaded = createTestWebViewRequest<Unit>("CSP test page load")
         val delegate =
             object : NSObject(), WKNavigationDelegateProtocol {
                 override fun webView(
@@ -69,7 +69,7 @@ class JsWebViewContextTest : JsWebViewContextBaseTest() {
                 """<meta http-equiv="Content-Security-Policy" content="script-src 'none'"><body>CSP test</body>""",
                 NSURL(string = "https://example.test"),
             )
-            loaded.await("CSP test page load")
+            loaded.await()
             // Keep the weakly held navigation delegate alive throughout loading.
             assertSame(delegate, webView.navigationDelegate)
             JsWebViewContext(webView, disposeWebView = {}).use { context ->
@@ -104,7 +104,7 @@ class JsWebViewContextTest : JsWebViewContextBaseTest() {
 
     @Test
     fun executesFromBackgroundThread() {
-        val request = JsWebViewBlockingRequest<Double>()
+        val request = createTestWebViewRequest<Double>("background test")
         val queue = dispatch_queue_create("app.zenmoney.jsbridge.test", null)
         dispatch_async(queue) {
             request.complete(
@@ -118,6 +118,6 @@ class JsWebViewContextTest : JsWebViewContextBaseTest() {
             )
         }
 
-        assertEquals(42.0, request.await("background test"))
+        assertEquals(42.0, request.await())
     }
 }

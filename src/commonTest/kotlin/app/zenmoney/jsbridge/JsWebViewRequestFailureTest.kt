@@ -2,6 +2,7 @@ package app.zenmoney.jsbridge
 
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -14,7 +15,7 @@ import kotlin.time.TestTimeSource
 
 class JsWebViewRequestFailureTest {
     @Test
-    fun expiredPreparationClosesContextWithoutExecutingLateWrappedScript() {
+    fun preparationReplyAtExpiredDeadlineCanExecuteBeforeWaiterTimesOut() {
         val clock = TestTimeSource()
         var executions = 0
         val webView =
@@ -23,24 +24,85 @@ class JsWebViewRequestFailureTest {
                     executions++
                     onMessage("""["r",1,42]""")
                 } else {
-                    // Model a suspended waiter: the native reply is delivered before await can run.
                     clock += 10_000.milliseconds
                     onMessage("""["x",1,"prepared"]""")
                     onMessage("""["x",1,"prepared"]""")
-                    onMessage("""["r",1,42]""")
                 }
             }
         JsWebViewContext(webView, clock).use { context ->
-            var observedFailure: Throwable? = null
-            context.invokeOnClose { observedFailure = it }
+            assertEquals(42, context.evaluateScript("42").use { it.int })
+            assertEquals(1, executions)
+            assertFalse(context.isClosed)
+        }
+    }
 
-            val failure = assertFailsWith<JsWebViewContextTimeoutException> { context.evaluateScript("42") }
+    @Test
+    fun suspendedPreparationExecutesOnceAndReturnsReadyReply() {
+        val clock = TestTimeSource()
+        var preparations = 0
+        var executions = 0
+        val source = "\"".repeat(2_000_000)
+        val webView =
+            FailureReportingWebView { script, _ ->
+                if (script == "prepared") {
+                    executions++
+                    clock += 6_000.milliseconds
+                    onMessage("""["r",1,42]""")
+                } else {
+                    preparations++
+                    // The callback arrives before await begins, after a long scheduling delay.
+                    clock += 150_000.milliseconds
+                    onMessage("""["x",1,"prepared"]""")
+                    onMessage("""["x",1,"prepared"]""")
+                }
+            }
+        JsWebViewContext(webView, clock).use { context ->
+            assertEquals(42, context.evaluateScript(source).use { it.int })
+            assertEquals(1, preparations)
+            assertEquals(1, executions)
+            assertFalse(context.isClosed)
+        }
+    }
 
-            assertSame(failure, observedFailure)
-            val diagnostics = assertNotNull(failure.diagnostics)
-            assertEquals("script-preparation", diagnostics.phase)
-            assertEquals(10_000, diagnostics.phaseElapsedMs)
-            assertEquals(0, executions)
+    @Test
+    fun timeoutDiagnosticsUseOriginalSourceAndWrappedLengths() {
+        val source = "\"".repeat(2_000_000)
+        for (startExecution in listOf(false, true)) {
+            val clock = TestTimeSource()
+            val webView =
+                FailureReportingWebView { script, _ ->
+                    if (script == "prepared") {
+                        clock += 10_000.milliseconds
+                    } else {
+                        clock += 150_000.milliseconds
+                        if (startExecution) onMessage("""["x",1,"prepared"]""")
+                    }
+                }
+            JsWebViewContext(webView, clock).use { context ->
+                val failure = assertFailsWith<JsWebViewContextTimeoutException> { context.evaluateScript(source) }
+                val snapshot = assertNotNull(failure.diagnostics)
+                assertEquals(if (startExecution) "script-execution" else "script-preparation", snapshot.phase)
+                assertEquals(if (startExecution) 8 else source.length, snapshot.scriptChars)
+                assertContains(snapshot.toString(), "timeoutMs=${if (startExecution) 10_000 else 30_000} extensions=0")
+                assertEquals(if (startExecution) 10_000L else 150_000L, snapshot.phaseElapsedMs)
+                assertEquals(if (startExecution) 160_000L else 150_000L, snapshot.requestElapsedMs)
+                assertTrue(context.isClosed)
+            }
+        }
+    }
+
+    @Test
+    fun nativeFailureAfterLongDelayIsPreservedWithoutStartingExecution() {
+        val clock = TestTimeSource()
+        val failure = IllegalStateException("Native evaluation failed")
+        val webView =
+            FailureReportingWebView { _, onFailure ->
+                clock += 150_000.milliseconds
+                onFailure(failure)
+                onMessage("""["x",1,"prepared"]""")
+            }
+        JsWebViewContext(webView, clock).use { context ->
+            assertSame(failure, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
             assertTrue(context.isClosed)
             assertTrue(webView.closed)
         }

@@ -180,9 +180,12 @@ abstract class JsContextTest {
 
             assertTrue(context.isClosed)
             assertFalse(closeJob.isCompleted)
-            withTimeout(5_000) {
-                running.await()
-                closeJob.join()
+            // Native WebView cleanup runs on a real platform queue, outside the virtual scheduler.
+            withContext(Dispatchers.Default) {
+                withTimeout(5_000) {
+                    running.await()
+                    closeJob.join()
+                }
             }
         }
 

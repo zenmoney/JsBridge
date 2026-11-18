@@ -82,31 +82,20 @@ private fun createWebView(configuration: WKWebViewConfiguration): WKWebView {
 }
 
 @OptIn(ExperimentalForeignApi::class)
-internal actual class JsWebViewBlockingRequest<T> {
+internal actual class JsWebViewRequestSignal {
     private val semaphore = dispatch_semaphore_create(0)
 
-    @Volatile
-    private var result: Result<T>? = null
-
-    actual fun complete(result: Result<T>) {
-        this.result = result
+    actual fun signal() {
         dispatch_semaphore_signal(semaphore)
     }
 
-    actual fun awaitResult(timeoutMillis: Long): Result<T>? {
+    actual fun await(timeoutMillis: Long) {
         if (!NSThread.isMainThread()) {
-            if (dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, timeoutMillis * 1_000_000L)) != 0L) {
-                return null
-            }
-            return checkNotNull(result)
+            dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, timeoutMillis * 1_000_000L))
+            return
         }
-
         val deadline = TimeSource.Monotonic.markNow() + timeoutMillis.milliseconds
-        while (true) {
-            result?.let { return it }
-            if (deadline.hasPassedNow()) {
-                return null
-            }
+        while (dispatch_semaphore_wait(semaphore, DISPATCH_TIME_NOW) != 0L && !deadline.hasPassedNow()) {
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.001, true)
         }
     }

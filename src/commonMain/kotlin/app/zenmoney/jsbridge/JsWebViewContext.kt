@@ -21,7 +21,7 @@ private const val NATIVE_EXCEPTION_TAG = "app.zenmoney.jsbridge.nativeException"
 private typealias JsWebViewRequestCompletion = (result: Result<JsWebViewProtocolValue>, nativeFailure: Boolean) -> Unit
 
 private class JsWebViewPendingRequest(
-    val diagnostics: JsWebViewRequestDiagnostics,
+    val request: JsWebViewBlockingRequest<JsWebViewProtocolValue>,
     val complete: JsWebViewRequestCompletion,
 ) {
     // Set before submitting the wrapped script to reject duplicate wrapping replies and late preparation failures.
@@ -146,10 +146,10 @@ class JsWebViewContext internal constructor(
                     try {
                         val onEvaluationEvent =
                             withPendingRequests {
-                                val request = it[requestId] ?: return@withPendingRequests null
-                                if (request.evaluationStarted) return@withPendingRequests null
-                                request.diagnostics.beginScriptExecution(wrappedScript.length).also {
-                                    request.evaluationStarted = true
+                                val pending = it[requestId] ?: return@withPendingRequests null
+                                if (pending.evaluationStarted) return@withPendingRequests null
+                                pending.request.beginScriptExecution(wrappedScript.length)?.also {
+                                    pending.evaluationStarted = true
                                 }
                             } ?: return
                         webView?.evaluateJavaScript(wrappedScript, onEvaluationEvent) { error ->
@@ -176,7 +176,7 @@ class JsWebViewContext internal constructor(
     override val UNDEFINED: JsUndefined = JsWebViewUndefined(this).also { registerWebViewValue(it) }
 
     override fun evaluateScript(script: String): JsValue =
-        executeWebViewMessageBlockingAndDecode(JsWebViewMessage.WrapScript(script), "eval")
+        executeWebViewMessageBlockingAndDecode(JsWebViewMessage.WrapScript(script), "eval", scriptChars = script.length)
 
     /**
      * Evaluates [expression] and applies [transform] to its completion value in the same native
@@ -198,6 +198,7 @@ class JsWebViewContext internal constructor(
         return executeWebViewMessageBlockingAndDecode(
             JsWebViewMessage.WrapScript(expression, (transform as JsWebViewObject).handle),
             "eval",
+            scriptChars = expression.length,
         ).autoClose()
     }
 
@@ -539,9 +540,10 @@ class JsWebViewContext internal constructor(
     internal fun executeWebViewMessageBlockingAndDecode(
         message: JsWebViewMessage,
         operation: String,
+        scriptChars: Int? = null,
     ): JsValue =
         try {
-            createWebViewValue(executeWebViewMessageBlocking(message, operation))
+            createWebViewValue(executeWebViewMessageBlocking(message, operation, scriptChars))
         } catch (e: JsWebViewThrownError) {
             throw createWebViewValue(e.error).use { createException(it) }
         }
@@ -565,19 +567,20 @@ class JsWebViewContext internal constructor(
     private fun executeWebViewMessageBlocking(
         message: JsWebViewMessage,
         operation: String,
+        scriptChars: Int? = null,
     ): JsWebViewProtocolValue {
         drainDeallocatedHandles()
-        val request = JsWebViewBlockingRequest<JsWebViewProtocolValue>()
         val diagnostics = JsWebViewRequestDiagnostics(this.id, operation, runtimeDiagnostics, timeSource)
+        val request = JsWebViewBlockingRequest<JsWebViewProtocolValue>(diagnostics)
         var nativeFailure = false
         val id =
-            executeWebViewMessage(message, diagnostics) { result, failedNativeExecution ->
+            executeWebViewMessage(message, request, scriptChars) { result, failedNativeExecution ->
                 // Publish the failure origin together with the result through the blocking request.
                 nativeFailure = failedNativeExecution
                 request.complete(result)
             }
         try {
-            return request.await(operation, diagnostics)
+            return request.await()
         } catch (error: Throwable) {
             if (error is JsWebViewContextTimeoutException) error.attachDiagnostics(diagnostics.snapshot(id))
             // A timeout or native failure leaves execution and refcounts uncertain. Retire the
@@ -604,14 +607,15 @@ class JsWebViewContext internal constructor(
 
     private fun executeWebViewMessage(
         message: JsWebViewMessage,
-        diagnostics: JsWebViewRequestDiagnostics,
+        request: JsWebViewBlockingRequest<JsWebViewProtocolValue>,
+        scriptChars: Int?,
         complete: JsWebViewRequestCompletion,
     ): Int {
         var id = -1
         withPendingRequests {
             if (!core.isClosed) {
                 id = requestId++
-                it[id] = JsWebViewPendingRequest(diagnostics, complete)
+                it[id] = JsWebViewPendingRequest(request, complete)
             }
         }
         if (id < 0) {
@@ -619,7 +623,7 @@ class JsWebViewContext internal constructor(
             return -1
         }
         try {
-            evaluateWebViewMessage(message, id, diagnostics)
+            evaluateWebViewMessage(message, id, request, scriptChars)
         } catch (e: Throwable) {
             completeRequest(id, Result.failure(e))
         }
@@ -646,7 +650,8 @@ class JsWebViewContext internal constructor(
     private fun evaluateWebViewMessage(
         message: JsWebViewMessage,
         requestId: Int = 0,
-        diagnostics: JsWebViewRequestDiagnostics? = null,
+        request: JsWebViewBlockingRequest<JsWebViewProtocolValue>? = null,
+        scriptChars: Int? = null,
     ) {
         val initializedWebView = getOrCreateWebView()
         val changes =
@@ -664,7 +669,8 @@ class JsWebViewContext internal constructor(
                 // each native callback reply whose result and execution failure are unused.
                 initializedWebView.evaluateJavaScript(script)
             } else {
-                initializedWebView.evaluateJavaScript(script, checkNotNull(diagnostics).beginRequest(script.length)) { error ->
+                val onEvaluationEvent = checkNotNull(request).beginRequest(scriptChars ?: script.length) ?: return
+                initializedWebView.evaluateJavaScript(script, onEvaluationEvent) { error ->
                     // A completed reply has already removed its request. A later native completion
                     // must not replace that reply or invalidate its context.
                     completeRequest(requestId, Result.failure(error), nativeFailure = true, preparationFailure = true)

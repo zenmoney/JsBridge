@@ -7,11 +7,13 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.completeWith
 import kotlinx.coroutines.withTimeoutOrNull
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 private var defaultAndroidContext: Context? = null
@@ -68,34 +70,24 @@ private fun createWebView(context: Context): WebView {
     return result!!.getOrThrow()
 }
 
-internal actual class JsWebViewBlockingRequest<T> {
-    private val latch = CountDownLatch(1)
-    private val completion = CompletableDeferred<Unit>()
-    private var result: Result<T>? = null
+internal actual class JsWebViewRequestSignal {
+    // A request is created and awaited on the context's owning thread; callbacks may signal from any thread.
+    private val semaphore = if (Looper.myLooper() != Looper.getMainLooper()) Semaphore(0) else null
+    private val notifications = if (semaphore == null) Channel<Unit>(Channel.CONFLATED) else null
 
-    actual fun complete(result: Result<T>) {
-        this.result = result
-        completion.complete(Unit)
-        latch.countDown()
+    actual fun signal() {
+        if (semaphore != null) semaphore.release() else checkNotNull(notifications).trySend(Unit)
     }
 
-    actual fun awaitResult(timeoutMillis: Long): Result<T>? {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            // Preparing a script replies on WebView's bridge thread and queues native execution
-            // back to main. Keep processing bridge tasks while this synchronous API waits.
-            return AndroidMainThread.runBlocking {
-                if (completion.isCompleted) return@runBlocking checkNotNull(result)
-                if (withTimeoutOrNull(timeoutMillis) {
-                        completion.await()
-                        true
-                    } != true
-                ) {
-                    return@runBlocking null
-                }
-                checkNotNull(result)
-            }
+    actual fun await(timeoutMillis: Long) {
+        if (semaphore != null) {
+            semaphore.tryAcquire(timeoutMillis, TimeUnit.MILLISECONDS)
+            return
         }
-        return if (latch.await(timeoutMillis, TimeUnit.MILLISECONDS)) checkNotNull(result) else null
+        // Only Main pumps bridge tasks; background waits must not run unrelated coroutine work.
+        AndroidMainThread.runBlocking {
+            withTimeoutOrNull(timeoutMillis) { checkNotNull(notifications).receive() }
+        }
     }
 }
 

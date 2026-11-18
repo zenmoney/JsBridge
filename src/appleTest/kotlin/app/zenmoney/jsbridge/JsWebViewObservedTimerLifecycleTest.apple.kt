@@ -119,12 +119,12 @@ class JsWebViewObservedTimerLifecycleTest {
         }
 
     private fun runBrowserTimerTest(block: suspend TestScope.() -> Unit) {
-        val request = JsWebViewBlockingRequest<Unit>()
+        val request = createTestWebViewRequest<Unit>("browser timer lifecycle test with active main run loop")
         val queue = dispatch_queue_create("app.zenmoney.jsbridge.browser.timer.lifecycle.test", null)
         dispatch_async(queue) {
             request.complete(runCatching { runTest { block() } })
         }
-        request.await("browser timer lifecycle test with active main run loop")
+        request.await()
     }
 
     private suspend fun <T> Deferred<T>.awaitBrowserResult(): T =
@@ -133,7 +133,7 @@ class JsWebViewObservedTimerLifecycleTest {
         }
 
     private fun WKWebView.evaluateString(script: String): String {
-        val request = JsWebViewBlockingRequest<String>()
+        val request = createTestWebViewRequest<String>("native WebView timer lifecycle inspection")
         onMainThread {
             evaluateJavaScript(script) { result, error ->
                 request.complete(
@@ -145,7 +145,7 @@ class JsWebViewObservedTimerLifecycleTest {
                 )
             }
         }
-        return request.await("native WebView timer lifecycle inspection")
+        return request.await()
     }
 
     private fun onMainThread(block: () -> Unit) {

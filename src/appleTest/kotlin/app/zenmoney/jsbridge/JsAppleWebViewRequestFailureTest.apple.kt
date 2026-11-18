@@ -139,10 +139,10 @@ class JsAppleWebViewRequestFailureTest {
                 assertFalse(disposed)
                 assertFalse(checkNotNull(completion).isCompleted)
             }
-            val cleanupCompleted = JsWebViewBlockingRequest<Throwable?>()
+            val cleanupCompleted = createTestWebViewRequest<Throwable?>("deferred native cleanup")
             context.closeAsync().invokeOnCompletion { cleanupCompleted.complete(Result.success(it)) }
             // Pump Main only after verifying that the caller returned and native cleanup is still pending.
-            assertEquals(failure, cleanupCompleted.await("deferred native cleanup"))
+            assertEquals(failure, cleanupCompleted.await())
             assertTrue(disposed)
             assertTrue(returnedWithoutMain, "Closing must not wait for a blocked Main queue")
             assertTrue(checkNotNull(completion).isCompleted)
@@ -217,7 +217,7 @@ class JsAppleWebViewRequestFailureTest {
     }
 
     private fun WKWebView.evaluateString(script: String): String {
-        val request = JsWebViewBlockingRequest<String>()
+        val request = createTestWebViewRequest<String>("native failure test setup")
         onMain {
             evaluateJavaScript(script) { result, error ->
                 request.complete(
@@ -229,7 +229,7 @@ class JsAppleWebViewRequestFailureTest {
                 )
             }
         }
-        return request.await("native failure test setup")
+        return request.await()
     }
 
     private fun onMain(block: () -> Unit) {

@@ -30,8 +30,20 @@ class JsWebViewRequestTimeoutAppleTest {
                 completedFailureIsPreservedWithNoTimeRemaining()
                 cancellationResultIsNotMistakenForAnExpiredWait()
                 absentReplyStillTimesOut()
+                completedResultCanBeReadRepeatedlyAndCannotBeOverwritten()
             }
         }
+    }
+
+    @Test
+    fun phaseChangeInterruptsLongerWaitOnMainAndBackgroundThreads() {
+        val check = {
+            assertWebViewShorterExecutionBudget { delay, action ->
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * 1_000_000), dispatch_get_main_queue()) { action() }
+            }
+        }
+        check()
+        onBackground(check)
     }
 
     private fun assertPhaseRenewal() {
@@ -41,10 +53,10 @@ class JsWebViewRequestTimeoutAppleTest {
     }
 
     private fun onBackground(block: () -> Unit) {
-        val completed = JsWebViewBlockingRequest<Unit>()
+        val completed = createTestWebViewRequest<Unit>("background request timeout test")
         dispatch_async(dispatch_queue_create("app.zenmoney.jsbridge.request.timeout.test", null)) {
             completed.complete(runCatching(block))
         }
-        completed.await("background request timeout test")
+        completed.await()
     }
 }

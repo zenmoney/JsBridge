@@ -24,13 +24,13 @@ class JsAppleWebViewLifecycleTest {
 
     @Test
     fun closingExternalWebViewContextOnBackgroundThreadPreservesEvaluationOrdering() {
-        val request = JsWebViewBlockingRequest<Unit>()
+        val request = createTestWebViewRequest<Unit>("background WebView disposal test")
         val queue = dispatch_queue_create("app.zenmoney.jsbridge.lifecycle.test", null)
         dispatch_async(queue) {
             request.complete(runCatching { assertExternalWebViewCanBeReused() })
         }
 
-        request.await("background WebView disposal test")
+        request.await()
     }
 
     private fun assertExternalWebViewCanBeReused() {
@@ -106,7 +106,7 @@ class JsAppleWebViewLifecycleTest {
     }
 
     private fun WKWebView.evaluateString(script: String): String {
-        val request = JsWebViewBlockingRequest<String>()
+        val request = createTestWebViewRequest<String>("native WebView lifecycle inspection")
         onMainThread {
             evaluateJavaScript(script) { result, error ->
                 request.complete(
@@ -118,7 +118,7 @@ class JsAppleWebViewLifecycleTest {
                 )
             }
         }
-        return request.await("native WebView lifecycle inspection")
+        return request.await()
     }
 
     private fun onMainThread(block: () -> Unit) {

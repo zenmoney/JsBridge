@@ -10,19 +10,38 @@ import kotlin.time.TestTimeSource
 
 class JsWebViewRequestDiagnosticsTest {
     @Test
-    fun expiredPreparationCannotStartExecutionOrResetItsDeadline() {
-        for (elapsed in listOf(10_000, 10_001, 150_000)) {
+    fun delayedPreparationBeforeWaiterResumesCanStartExecutionOnce() {
+        val clock = TestTimeSource()
+        val diagnostics = JsWebViewRequestDiagnostics(7, "eval", JsWebViewEvaluationDiagnostics(), clock)
+        diagnostics.beginRequest(42)
+        clock += 9_000.milliseconds
+        val wait = diagnostics.beginWait()
+        assertEquals(1_000, wait.timeoutMillis)
+        clock += 1_201.milliseconds
+
+        diagnostics.beginScriptExecution(100)
+        assertEquals(10_000, diagnostics.remainingTimeoutMillis())
+        // Returning from the old wait neither expires nor extends the execution phase.
+        assertTrue(diagnostics.shouldWaitAgain(wait))
+        val snapshot = diagnostics.snapshot(1)
+        assertEquals("script-execution", snapshot.phase)
+        assertEquals(10_201, snapshot.requestElapsedMs)
+        assertEquals(0, snapshot.phaseElapsedMs)
+        assertContains(snapshot.toString(), "timeoutMs=10000 extensions=0")
+    }
+
+    @Test
+    fun budgetsUseOriginalSourceAndWrappedLengthsWithoutOverflowOrCap() {
+        for (size in listOf(0, 42, 2_000_000, Int.MAX_VALUE)) {
             val clock = TestTimeSource()
             val diagnostics = JsWebViewRequestDiagnostics(7, "eval", JsWebViewEvaluationDiagnostics(), clock)
-            diagnostics.beginRequest(2_000_000)
-            clock += elapsed.milliseconds
-
-            val failure = assertFailsWith<JsWebViewContextTimeoutException> { diagnostics.beginScriptExecution(100) }
-
-            assertEquals("eval", failure.operation)
-            assertEquals(0, diagnostics.remainingTimeoutMillis(10_000))
-            assertEquals("script-preparation", diagnostics.snapshot(1).phase)
-            assertEquals(2_000_000, diagnostics.snapshot(1).scriptChars)
+            diagnostics.beginRequest(size)
+            assertEquals(10_000L + size.toLong() * 10_000 / 1_000_000, diagnostics.remainingTimeoutMillis())
+            assertEquals(size, diagnostics.snapshot(1).scriptChars)
+            val wrappedSize = size / 2
+            diagnostics.beginScriptExecution(wrappedSize)
+            assertEquals(10_000L + wrappedSize.toLong() * 2_000 / 1_000_000, diagnostics.remainingTimeoutMillis())
+            assertEquals(wrappedSize, diagnostics.snapshot(1).scriptChars)
         }
     }
 
@@ -30,23 +49,23 @@ class JsWebViewRequestDiagnosticsTest {
     fun scriptExecutionGetsItsOwnBoundedTimeout() {
         val clock = TestTimeSource()
         val diagnostics = JsWebViewRequestDiagnostics(7, "eval", JsWebViewEvaluationDiagnostics(), clock)
-        val preparationEvent = diagnostics.beginRequest(2_000_000)
+        val preparationEvent = diagnostics.beginRequest(42)
         clock += 9_400.milliseconds
-        assertEquals(600, diagnostics.remainingTimeoutMillis(10_000))
+        assertEquals(600, diagnostics.remainingTimeoutMillis())
 
-        val executionEvent = diagnostics.beginScriptExecution(2_000_000)
-        assertEquals(10_000, diagnostics.remainingTimeoutMillis(10_000))
+        val executionEvent = diagnostics.beginScriptExecution(100)
+        assertEquals(10_000, diagnostics.remainingTimeoutMillis())
         clock += 700.milliseconds
-        assertEquals(9_300, diagnostics.remainingTimeoutMillis(10_000))
+        assertEquals(9_300, diagnostics.remainingTimeoutMillis())
 
         // Native acknowledgements, including a late preparation callback, do not extend the deadline.
         preparationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
         executionEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
-        assertEquals(9_300, diagnostics.remainingTimeoutMillis(10_000))
+        assertEquals(9_300, diagnostics.remainingTimeoutMillis())
         clock += 9_300.milliseconds
-        assertEquals(0, diagnostics.remainingTimeoutMillis(10_000))
+        assertEquals(0, diagnostics.remainingTimeoutMillis())
         clock += 1.milliseconds
-        assertEquals(0, diagnostics.remainingTimeoutMillis(10_000))
+        assertEquals(0, diagnostics.remainingTimeoutMillis())
     }
 
     @Test
@@ -56,9 +75,9 @@ class JsWebViewRequestDiagnosticsTest {
         val onEvent = diagnostics.beginRequest(205)
         clock += 9_999.milliseconds
         onEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
-        assertEquals(1, diagnostics.remainingTimeoutMillis(10_000))
+        assertEquals(1, diagnostics.remainingTimeoutMillis())
         clock += 1.milliseconds
-        assertEquals(0, diagnostics.remainingTimeoutMillis(10_000))
+        assertEquals(0, diagnostics.remainingTimeoutMillis())
     }
 
     @Test
@@ -94,7 +113,7 @@ class JsWebViewRequestDiagnosticsTest {
             "contextId=7 requestId=1 phase=script-preparation " +
                 "lastEvent=native-evaluation-succeeded runtimeLastEvent=native-evaluation-succeeded",
         )
-        assertTrue(Regex("requestElapsedMs=\\d+ phaseElapsedMs=\\d+ scriptChars=120$").containsMatchIn(completed.toString()))
+        assertTrue(Regex("requestElapsedMs=\\d+ phaseElapsedMs=\\d+ scriptChars=120 ").containsMatchIn(completed.toString()))
 
         // Previously captured snapshots must not change when native callbacks arrive.
         assertEquals("dispatch-requested", queued.lastEvent)
@@ -154,29 +173,29 @@ internal fun assertNativeWebViewEvaluationEvents(webView: JsWebView) {
                 JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED,
             )
         val runtimeEvents = mutableListOf<JsWebViewEvaluationEvent>()
-        val ready = JsWebViewBlockingRequest<Unit>()
+        val ready = createTestWebViewRequest<Unit>("runtime installation events test")
         webView.initializeRuntime { event ->
             runtimeEvents.add(event)
             if (event >= JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED) ready.complete(Result.success(Unit))
         }
-        ready.await("runtime installation events test")
+        ready.await()
         assertEquals(expected, runtimeEvents)
 
         val evaluationEvents = mutableListOf<JsWebViewEvaluationEvent>()
-        val completed = JsWebViewBlockingRequest<Unit>()
+        val completed = createTestWebViewRequest<Unit>("native evaluation events test")
         webView.evaluateJavaScript("42", { event ->
             evaluationEvents.add(event)
             if (event == JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED) completed.complete(Result.success(Unit))
         }, { failure -> completed.complete(Result.failure(failure)) })
-        completed.await("native evaluation events test")
+        completed.await()
         assertEquals(expected, evaluationEvents)
 
         val failureEvents = mutableListOf<JsWebViewEvaluationEvent>()
-        val failed = JsWebViewBlockingRequest<Unit>()
+        val failed = createTestWebViewRequest<Unit>("failed native evaluation events test")
         webView.evaluateJavaScript("throw new Error('native probe')", failureEvents::add) { failure ->
             failed.complete(Result.failure(failure))
         }
-        assertFailsWith<IllegalStateException> { failed.await("failed native evaluation events test") }
+        assertFailsWith<IllegalStateException> { failed.await() }
         assertEquals(expected.dropLast(1) + JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED, failureEvents)
     }
 }

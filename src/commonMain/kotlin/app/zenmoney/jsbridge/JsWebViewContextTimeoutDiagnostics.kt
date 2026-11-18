@@ -20,11 +20,19 @@ class JsWebViewContextTimeoutDiagnostics internal constructor(
     val requestElapsedMs: Long,
     /** Time since the current phase began, measured with a monotonic clock. */
     val phaseElapsedMs: Long,
-    /** Length of the submitted script for this phase, including protocol wrapping, in UTF-16 code units. */
+    /**
+     * Length in UTF-16 code units: original source before escaping for preparation,
+     * the wrapped script for execution, or the serialized script for a bridge command.
+     */
     val scriptChars: Int,
+    /** Full budget of the current phase, included only in text diagnostics. */
+    private val timeoutMs: Long,
+    /** Number of extensions in the current phase, included only in text diagnostics. */
+    private val extensions: Int,
 ) {
     override fun toString(): String =
         "contextId=$contextId requestId=$requestId phase=$phase " +
             "lastEvent=$lastEvent runtimeLastEvent=$runtimeLastEvent " +
-            "requestElapsedMs=$requestElapsedMs phaseElapsedMs=$phaseElapsedMs scriptChars=$scriptChars"
+            "requestElapsedMs=$requestElapsedMs phaseElapsedMs=$phaseElapsedMs scriptChars=$scriptChars " +
+            "timeoutMs=$timeoutMs extensions=$extensions"
 }

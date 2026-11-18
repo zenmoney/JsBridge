@@ -21,29 +21,40 @@ class JsWebViewRequestTimeoutJvmTest {
     }
 
     @Test
+    fun shorterExecutionBudgetInterruptsPreparationWait() {
+        val executor = Executors.newSingleThreadScheduledExecutor()
+        try {
+            assertWebViewShorterExecutionBudget { delay, action -> executor.schedule(action, delay, TimeUnit.MILLISECONDS) }
+        } finally {
+            executor.shutdownNow()
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
     fun missingExecutionReplyStillTimesOut() {
-        val request = JsWebViewBlockingRequest<Int>()
-        val diagnostics = JsWebViewRequestDiagnostics(7, "eval", JsWebViewEvaluationDiagnostics())
-        diagnostics.beginRequest(100)
-        diagnostics.beginScriptExecution(100)
+        val diagnostics = JsWebViewRequestDiagnostics(7, "eval", JsWebViewEvaluationDiagnostics(), baseTimeoutMillis = 50)
+        val request = JsWebViewBlockingRequest<Int>(diagnostics)
+        request.beginRequest(100)
+        request.beginScriptExecution(100)
         val failure =
             assertFailsWith<JsWebViewContextTimeoutException> {
-                request.await("eval", diagnostics, timeoutMillis = 50)
+                request.await()
             }
         assertEquals("eval", failure.operation)
     }
 
     @Test
     fun completedFailureIsNotMistakenForAnExpiredWait() {
-        val request = JsWebViewBlockingRequest<Int>()
+        val diagnostics = JsWebViewRequestDiagnostics(7, "eval", JsWebViewEvaluationDiagnostics(), baseTimeoutMillis = 50)
+        val request = JsWebViewBlockingRequest<Int>(diagnostics)
+        request.beginRequest(100)
         val failure = JsWebViewContextTimeoutException("eval")
         request.complete(Result.failure(failure))
-        val diagnostics = JsWebViewRequestDiagnostics(7, "eval", JsWebViewEvaluationDiagnostics())
-        diagnostics.beginRequest(100)
         assertSame(
             failure,
             assertFailsWith<JsWebViewContextTimeoutException> {
-                request.await("eval", diagnostics, timeoutMillis = 1_000)
+                request.await()
             },
         )
     }
