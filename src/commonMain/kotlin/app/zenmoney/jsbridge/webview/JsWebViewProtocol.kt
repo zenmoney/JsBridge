@@ -1,10 +1,15 @@
-package app.zenmoney.jsbridge
+package app.zenmoney.jsbridge.webview
 
 import androidx.collection.IntIntMap
+import app.zenmoney.jsbridge.expectJsonChar
+import app.zenmoney.jsbridge.expectJsonEnd
+import app.zenmoney.jsbridge.peekJsonChar
 import app.zenmoney.jsbridge.serialization.ExpressionValueCodec
 import app.zenmoney.jsbridge.serialization.ExpressionValueTag
 import app.zenmoney.jsbridge.serialization.JsValueWire
 import app.zenmoney.jsbridge.serialization.expressionValueCoreCodecFactorySource
+import app.zenmoney.jsbridge.skipJsonWhitespace
+import app.zenmoney.jsbridge.toJson
 import kotlin.jvm.JvmInline
 
 internal enum class JsWebViewProtocolCode(

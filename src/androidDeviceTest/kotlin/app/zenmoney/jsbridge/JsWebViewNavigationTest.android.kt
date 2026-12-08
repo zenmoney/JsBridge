@@ -5,6 +5,8 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_ANDROID_INTERFACE
+import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_BRIDGE
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout

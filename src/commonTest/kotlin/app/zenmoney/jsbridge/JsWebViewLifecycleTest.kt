@@ -1,5 +1,9 @@
 package app.zenmoney.jsbridge
 
+import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_ANDROID_INTERFACE
+import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_BRIDGE
+import app.zenmoney.jsbridge.webview.JsWebView
+import app.zenmoney.jsbridge.webview.jsWebViewRuntimeScript
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals

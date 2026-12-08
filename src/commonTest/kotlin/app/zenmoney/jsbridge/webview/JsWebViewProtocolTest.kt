@@ -1,6 +1,10 @@
-package app.zenmoney.jsbridge
+package app.zenmoney.jsbridge.webview
 
 import androidx.collection.intIntMapOf
+import app.zenmoney.jsbridge.JsBoolean
+import app.zenmoney.jsbridge.JsContext
+import app.zenmoney.jsbridge.JsString
+import app.zenmoney.jsbridge.toJson
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals

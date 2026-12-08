@@ -1,5 +1,6 @@
 package app.zenmoney.jsbridge
 
+import app.zenmoney.jsbridge.webview.JsWebView
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit

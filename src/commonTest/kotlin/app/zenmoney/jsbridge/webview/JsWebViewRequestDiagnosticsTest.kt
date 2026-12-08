@@ -1,5 +1,6 @@
-package app.zenmoney.jsbridge
+package app.zenmoney.jsbridge.webview
 
+import app.zenmoney.jsbridge.JsWebViewContextTimeoutException
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals

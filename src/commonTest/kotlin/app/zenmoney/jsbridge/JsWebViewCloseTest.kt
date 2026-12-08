@@ -1,5 +1,6 @@
 package app.zenmoney.jsbridge
 
+import app.zenmoney.jsbridge.webview.JsWebView
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlin.test.Test

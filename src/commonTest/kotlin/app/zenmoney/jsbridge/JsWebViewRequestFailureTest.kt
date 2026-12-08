@@ -1,5 +1,7 @@
 package app.zenmoney.jsbridge
 
+import app.zenmoney.jsbridge.webview.JsWebView
+import app.zenmoney.jsbridge.webview.JsWebViewEvaluationEvent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertContains

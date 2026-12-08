@@ -1,4 +1,4 @@
-package app.zenmoney.jsbridge
+package app.zenmoney.jsbridge.webview
 
 /** Prepares a Script completion value without compiling strings in the page (eval/Function). */
 internal val jsWebViewAcornScriptWrapperSource =

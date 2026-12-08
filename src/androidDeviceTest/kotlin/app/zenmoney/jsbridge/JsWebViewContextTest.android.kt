@@ -5,6 +5,8 @@ import android.os.Handler
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import app.zenmoney.jsbridge.webview.assertNativeWebViewEvaluationEvents
+import app.zenmoney.jsbridge.webview.createJsWebView
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers

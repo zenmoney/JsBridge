@@ -4,6 +4,8 @@ import android.content.Context
 import android.webkit.WebView
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_BRIDGE
+import app.zenmoney.jsbridge.webview.createJsWebViewRuntimeScript
 import kotlinx.coroutines.Job
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit

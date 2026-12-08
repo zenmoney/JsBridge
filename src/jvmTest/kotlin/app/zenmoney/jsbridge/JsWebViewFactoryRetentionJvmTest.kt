@@ -1,5 +1,6 @@
 package app.zenmoney.jsbridge
 
+import app.zenmoney.jsbridge.webview.JsWebView
 import java.lang.ref.WeakReference
 import kotlin.test.Test
 import kotlin.test.assertNotNull

@@ -1,5 +1,6 @@
-package app.zenmoney.jsbridge
+package app.zenmoney.jsbridge.webview
 
+import app.zenmoney.jsbridge.JsWebViewContextTimeoutDiagnostics
 import co.touchlab.stately.concurrency.Lock
 import co.touchlab.stately.concurrency.withLock
 import kotlin.time.Duration.Companion.milliseconds

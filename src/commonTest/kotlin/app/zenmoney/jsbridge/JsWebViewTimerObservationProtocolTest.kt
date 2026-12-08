@@ -5,6 +5,10 @@ import app.zenmoney.jsbridge.JsEventLoopPolicy.ExistingApiAction.OBSERVE
 import app.zenmoney.jsbridge.JsEventLoopPolicy.ExistingApiAction.REPLACE
 import app.zenmoney.jsbridge.JsEventLoopPolicy.MissingApiAction.INSTALL
 import app.zenmoney.jsbridge.JsEventLoopPolicy.MissingApiAction.SKIP
+import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_ANDROID_INTERFACE
+import app.zenmoney.jsbridge.webview.JsWebView
+import app.zenmoney.jsbridge.webview.JsWebViewMessage
+import app.zenmoney.jsbridge.webview.JsWebViewProtocolValue
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.TestScope

@@ -1,4 +1,4 @@
-package app.zenmoney.jsbridge
+package app.zenmoney.jsbridge.webview
 
 import co.touchlab.stately.concurrency.Lock
 import co.touchlab.stately.concurrency.withLock

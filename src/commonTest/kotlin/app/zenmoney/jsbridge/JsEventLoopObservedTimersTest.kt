@@ -3,6 +3,7 @@ package app.zenmoney.jsbridge
 import app.zenmoney.jsbridge.JsEventLoopPolicy.ExistingApiAction.KEEP
 import app.zenmoney.jsbridge.JsEventLoopPolicy.ExistingApiAction.OBSERVE
 import app.zenmoney.jsbridge.JsEventLoopPolicy.MissingApiAction.SKIP
+import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_BRIDGE
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest

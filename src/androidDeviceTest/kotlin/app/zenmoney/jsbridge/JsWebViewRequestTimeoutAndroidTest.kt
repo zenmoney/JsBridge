@@ -1,6 +1,9 @@
 package app.zenmoney.jsbridge
 
 import androidx.test.platform.app.InstrumentationRegistry
+import app.zenmoney.jsbridge.webview.JsWebViewBlockingRequestTest
+import app.zenmoney.jsbridge.webview.assertWebViewRequestPhaseRenewal
+import app.zenmoney.jsbridge.webview.assertWebViewShorterExecutionBudget
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test

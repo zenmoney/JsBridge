@@ -7,6 +7,7 @@ import androidx.collection.mutableObjectListOf
 import androidx.collection.mutableScatterMapOf
 import app.zenmoney.jsbridge.JsEventLoopPolicy.ExistingApiAction
 import app.zenmoney.jsbridge.JsEventLoopPolicy.MissingApiAction
+import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_BRIDGE
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred

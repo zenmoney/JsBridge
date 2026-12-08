@@ -24,3 +24,11 @@ class JsWebViewContextTimeoutException internal constructor(
         requestDiagnostics = value
     }
 }
+
+/**
+ * The expected JavaScript bridge session is unexpectedly unavailable while the WebView adapter is open.
+ * This does not imply that the page or its JavaScript execution context was destroyed.
+ * The detached [JsWebViewContext] is closed before its blocking request throws this exception.
+ */
+class JsWebViewContextDetachedException internal constructor() :
+    IllegalStateException("JsWebView context is detached from its JavaScript bridge session")

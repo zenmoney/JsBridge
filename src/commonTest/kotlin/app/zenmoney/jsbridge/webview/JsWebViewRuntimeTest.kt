@@ -1,5 +1,7 @@
-package app.zenmoney.jsbridge
+package app.zenmoney.jsbridge.webview
 
+import app.zenmoney.jsbridge.JsContext
+import app.zenmoney.jsbridge.JsString
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
