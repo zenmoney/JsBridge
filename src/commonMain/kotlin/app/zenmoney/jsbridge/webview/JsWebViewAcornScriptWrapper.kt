@@ -9,13 +9,15 @@ internal val jsWebViewAcornScriptWrapperSource =
             if (!parse) parse = ($jsWebViewAcornFactorySource)();
             // Match the existing block-scoped evaluation, including global var declarations.
             source = "{\n" + source + "\n}";
-            const names = [];
+            let name = "__appZenmoneyCompletion";
             const tree = parse(source, {
                 ecmaVersion: "latest",
-                onToken(token) { if (typeof token.value === "string") names.push(token.value); }
+                // Check decoded tokens as they arrive, including identifiers and strings with escapes.
+                onToken(token) {
+                    if (typeof token.value === "string") while (token.value.includes(name)) name += "_";
+                }
             });
-            let name = "__appZenmoneyCompletion";
-            while (source.includes(name) || names.some(value => value.includes(name))) name += "_";
+            while (source.includes(name)) name += "_";
             const value = name + "Value";
             const error = name + "Error";
             const edits = [];

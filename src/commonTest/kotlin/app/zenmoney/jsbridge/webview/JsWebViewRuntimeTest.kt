@@ -140,6 +140,7 @@ class JsWebViewRuntimeTest {
                     "const pattern = /[;{}]/; pattern.test(';')", "`a;\u0024{1 + 2}`",
                     "1\n2", "(function () { return 42; })()", "let x = 1; (() => ++x)()",
                     "var __appZenmoneyCompletionValue = 42; __appZenmoneyCompletionValue",
+                    "var \\u005f_appZenmoneyCompletionValue = 43; \\u005f_appZenmoneyCompletionValue",
                     "1; function f() {}", "1; class C {}", "1; debugger;"
                 ];
                 for (const script of scripts) {
