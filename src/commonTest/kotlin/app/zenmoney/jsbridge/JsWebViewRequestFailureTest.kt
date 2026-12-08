@@ -80,7 +80,7 @@ class JsWebViewRequestFailureTest {
                 webView.install = { record, onFailure ->
                     record(JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED)
                     webView.onMessage("""["i",${context.id}]""")
-                    if (nativeFailure) onFailure(IllegalStateException("Native evaluation failed"))
+                    if (nativeFailure) onFailure(JsWebViewContextNativeEvaluationException("WKErrorDomain", 5, true))
                 }
 
                 val timeout = assertFailsWith<JsWebViewContextTimeoutException> { context.evaluateScript("42") }
@@ -99,6 +99,54 @@ class JsWebViewRequestFailureTest {
             assertSame(original, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
             assertObservedFailure(context, original)
             assertTrue(webView.closed)
+        }
+    }
+
+    @Test
+    fun bridgeReplySurvivesUnsupportedNativeResultWithoutReplayingTheRequest() {
+        var submissions = 0
+        val webView =
+            FailureReportingWebView { script, onFailure ->
+                submissions++
+                onFailure(JsWebViewContextNativeEvaluationException("WKErrorDomain", 5, true))
+                reply(script, 42)
+            }
+        createContext(webView).use { context ->
+            assertEquals(42, context.evaluateScript("42").use { it.int })
+            assertEquals(1, submissions)
+            assertFalse(context.isClosed)
+        }
+    }
+
+    @Test
+    fun missingBridgeReplyPreservesTheNativeErrorAndRequestDiagnostics() {
+        val clock = TestTimeSource()
+        val nativeFailure = JsWebViewContextNativeEvaluationException("WKErrorDomain", 5, true)
+        val webView =
+            FailureReportingWebView { _, onFailure ->
+                reportEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED)
+                onFailure(nativeFailure)
+                clock += 10_001.milliseconds
+            }
+        testJsWebViewContext(clock) { webView }.use { context ->
+            var reportedDiagnostics: JsWebViewContextRequestDiagnostics? = null
+            context.invokeOnClose { reportedDiagnostics = (it as? JsWebViewContextNativeEvaluationException)?.diagnostics }
+            val failure = assertFailsWith<JsWebViewContextNativeEvaluationException> { context.evaluateScript("42") }
+            assertSame(nativeFailure, failure.cause)
+            assertEquals("WKErrorDomain", failure.domain)
+            assertEquals(5L, failure.code)
+            assertEquals("eval", failure.operation)
+            val diagnostics = assertNotNull(failure.diagnostics)
+            assertSame(diagnostics, reportedDiagnostics)
+            assertEquals(context.id, diagnostics.contextId)
+            assertEquals(1, diagnostics.requestId)
+            assertEquals("script-preparation", diagnostics.phase)
+            assertEquals("native-evaluation-failed", diagnostics.lastEvent)
+            assertEquals("native-evaluation-succeeded", diagnostics.runtimeLastEvent)
+            assertEquals(10_001L, diagnostics.requestElapsedMs)
+            assertEquals(10_001L, diagnostics.phaseElapsedMs)
+            assertEquals(2, diagnostics.scriptChars)
+            assertTrue(context.isClosed)
         }
     }
 

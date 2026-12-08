@@ -1,7 +1,10 @@
 package app.zenmoney.jsbridge
 
+/** Shared request snapshot. The underlying class retains its published name for binary compatibility. */
+typealias JsWebViewContextRequestDiagnostics = JsWebViewContextTimeoutDiagnostics
+
 /**
- * An immutable snapshot of a timed out [JsWebViewContext] request, captured before context cleanup.
+ * An immutable snapshot of a failed [JsWebViewContext] request, captured before context cleanup.
  * Contains only phase and event labels, identifiers, sizes and monotonic timings, never script source or arguments.
  * [toString] formats these fields for logs; use the individual properties for crash-report metadata.
  */

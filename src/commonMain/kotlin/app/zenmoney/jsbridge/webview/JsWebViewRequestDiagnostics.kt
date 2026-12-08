@@ -1,6 +1,6 @@
 package app.zenmoney.jsbridge.webview
 
-import app.zenmoney.jsbridge.JsWebViewContextTimeoutDiagnostics
+import app.zenmoney.jsbridge.JsWebViewContextRequestDiagnostics
 import co.touchlab.stately.concurrency.Lock
 import co.touchlab.stately.concurrency.withLock
 import kotlin.time.Duration.Companion.milliseconds
@@ -127,8 +127,8 @@ internal class JsWebViewRequestDiagnostics(
 
     fun remainingTimeoutMillis(): Long = evaluation.remainingMillis()
 
-    fun snapshot(requestId: Int): JsWebViewContextTimeoutDiagnostics =
-        JsWebViewContextTimeoutDiagnostics(
+    fun snapshot(requestId: Int): JsWebViewContextRequestDiagnostics =
+        JsWebViewContextRequestDiagnostics(
             contextId = contextId,
             requestId = requestId,
             phase = evaluation.phase.label,

@@ -1,18 +1,22 @@
 package app.zenmoney.jsbridge.webview
 
 import app.zenmoney.jsbridge.JsWebViewBinding
+import app.zenmoney.jsbridge.JsWebViewContextNativeEvaluationException
 import app.zenmoney.jsbridge.JsWebViewRendererTerminationSignal
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.objcPtr
 import platform.CoreFoundation.CFRunLoopRunInMode
 import platform.CoreFoundation.kCFRunLoopDefaultMode
 import platform.CoreGraphics.CGRectMake
+import platform.Foundation.NSError
 import platform.Foundation.NSHashTable
 import platform.Foundation.NSHashTableObjectPointerPersonality
 import platform.Foundation.NSHashTableWeakMemory
 import platform.Foundation.NSNumber
 import platform.Foundation.NSString
 import platform.Foundation.NSThread
+import platform.WebKit.WKErrorDomain
+import platform.WebKit.WKErrorJavaScriptResultTypeIsUnsupported
 import platform.WebKit.WKNavigationDelegateProtocol
 import platform.WebKit.WKScriptMessage
 import platform.WebKit.WKScriptMessageHandlerProtocol
@@ -120,7 +124,7 @@ internal class AppleJsWebView(
             webView.evaluateJavaScript(script, null)
         } else {
             webView.evaluateJavaScript(script) { result, error ->
-                onComplete((result as? NSNumber)?.boolValue, error?.let { IllegalStateException(it.localizedDescription) })
+                onComplete((result as? NSNumber)?.boolValue, error?.toEvaluationException())
             }
         }
     }
@@ -154,3 +158,11 @@ private class AppleMessageHandler(
         webView.receiveMessage(didReceiveScriptMessage)
     }
 }
+
+private fun NSError.toEvaluationException(): JsWebViewContextNativeEvaluationException =
+    JsWebViewContextNativeEvaluationException(
+        domain.orEmpty(),
+        code,
+        domain == WKErrorDomain && code == WKErrorJavaScriptResultTypeIsUnsupported,
+        message = localizedDescription,
+    )

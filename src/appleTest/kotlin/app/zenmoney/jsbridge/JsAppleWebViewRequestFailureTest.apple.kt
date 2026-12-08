@@ -24,10 +24,12 @@ import platform.darwin.dispatch_semaphore_wait
 import platform.darwin.dispatch_sync
 import platform.darwin.dispatch_time
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.TimeSource
 
@@ -195,14 +197,22 @@ class JsAppleWebViewRequestFailureTest {
             // Queue a release whose prefix cannot execute after dispatch starts throwing.
             context.evaluateScript("({ retained: true })").close()
             webView.evaluateString("$JS_WEB_VIEW_BRIDGE.dispatch = () => { throw new Error('native failure'); }; 'ready'")
+            val nativeFailure = assertFailsWith<IllegalStateException> { webView.evaluateString("$JS_WEB_VIEW_BRIDGE.dispatch()") }
             val started = NSDate().timeIntervalSinceReferenceDate
 
-            val failure = assertFailsWith<IllegalStateException> { context.evaluateScript("42") }
+            val failure = assertFailsWith<JsWebViewContextNativeEvaluationException> { context.evaluateScript("42") }
 
             assertTrue(NSDate().timeIntervalSinceReferenceDate - started < 2.0, "A native failure must not wait for the RPC timeout")
-            assertFalse(failure is JsWebViewContextDetachedException)
+            assertEquals(assertNotNull(nativeFailure.message), failure.cause?.message)
+            assertEquals("WKErrorDomain", failure.domain)
+            assertEquals("eval", failure.operation)
+            val diagnostics = assertNotNull(failure.diagnostics)
+            assertEquals(context.id, diagnostics.contextId)
+            assertEquals("script-preparation", diagnostics.phase)
+            assertEquals("native-evaluation-failed", diagnostics.lastEvent)
+            assertEquals(2, diagnostics.scriptChars)
+            assertContains(failure.message.orEmpty(), "operation=eval phase=script-preparation")
             assertTrue(context.isClosed)
-            assertTrue(failure.message.orEmpty().isNotEmpty())
             assertEquals("undefined", webView.evaluateString("typeof $JS_WEB_VIEW_BRIDGE"))
         }
     }

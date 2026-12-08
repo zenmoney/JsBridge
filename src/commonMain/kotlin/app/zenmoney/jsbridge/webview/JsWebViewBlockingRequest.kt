@@ -1,5 +1,6 @@
 package app.zenmoney.jsbridge.webview
 
+import app.zenmoney.jsbridge.JsWebViewContextNativeEvaluationException
 import app.zenmoney.jsbridge.JsWebViewContextTimeoutException
 import co.touchlab.stately.concurrency.Lock
 import co.touchlab.stately.concurrency.withLock
@@ -25,8 +26,15 @@ internal class JsWebViewBlockingRequest<T>(
     private var waiters = emptyList<JsWebViewRequestSignal>()
     private var result: Result<T>? = null
     private var pendingScriptSubmission: (() -> Unit)? = null
+    private var conversionFailure: JsWebViewContextNativeEvaluationException? = null
 
     val operation: String get() = diagnostics.operation
+
+    fun awaitBridgeReplyAfter(failure: JsWebViewContextNativeEvaluationException) {
+        lock.withLock {
+            if (result == null) conversionFailure = failure
+        }
+    }
 
     fun complete(result: Result<T>) {
         val wake =
@@ -71,6 +79,7 @@ internal class JsWebViewBlockingRequest<T>(
             lock.withLock {
                 if (result != null) return null
                 wake = waiters
+                conversionFailure = null
                 diagnostics.begin()
             }
         wake.forEach { it.signal() }
@@ -120,7 +129,7 @@ internal class JsWebViewBlockingRequest<T>(
                 lock.withLock {
                     result?.let { return it.getOrThrow() }
                     if (pendingScriptSubmission != null || diagnostics.shouldWaitAgain(wait)) return@withLock emptyList()
-                    val failure = JsWebViewContextTimeoutException(diagnostics.operation)
+                    val failure = conversionFailure ?: JsWebViewContextTimeoutException(diagnostics.operation)
                     publishResult(Result.failure(failure))
                 }
             wake.forEach { it.signal() }

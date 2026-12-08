@@ -14,13 +14,13 @@ class JsWebViewContextTimeoutException internal constructor(
     /** The bridge operation that timed out, such as `eval` or `call`. */
     val operation: String,
 ) : IllegalStateException("Timed out executing JsWebViewContext") {
-    private var requestDiagnostics: JsWebViewContextTimeoutDiagnostics? = null
+    private var requestDiagnostics: JsWebViewContextRequestDiagnostics? = null
 
     /** A snapshot captured before context cleanup, or null if no request diagnostics were attached. */
-    val diagnostics: JsWebViewContextTimeoutDiagnostics?
+    val diagnostics: JsWebViewContextRequestDiagnostics?
         get() = requestDiagnostics
 
-    internal fun attachDiagnostics(value: JsWebViewContextTimeoutDiagnostics) {
+    internal fun attachDiagnostics(value: JsWebViewContextRequestDiagnostics) {
         requestDiagnostics = value
     }
 }
@@ -32,3 +32,16 @@ class JsWebViewContextTimeoutException internal constructor(
  */
 class JsWebViewContextDetachedException internal constructor() :
     IllegalStateException("JsWebView context is detached from its JavaScript bridge session")
+
+/** WebKit failed to deliver a native evaluation result. The bridge reply, when available, carries the actual JS value. */
+class JsWebViewContextNativeEvaluationException internal constructor(
+    val domain: String,
+    val code: Long,
+    internal val isResultTypeUnsupported: Boolean,
+    val operation: String? = null,
+    /** Request state captured before context cleanup, or null for a raw WebKit error. */
+    val diagnostics: JsWebViewContextRequestDiagnostics? = null,
+    cause: Throwable? = null,
+    message: String =
+        "WebView evaluation failed: $domain ($code)" + (operation?.let { " operation=$it phase=${diagnostics?.phase}" } ?: ""),
+) : IllegalStateException(message, cause)

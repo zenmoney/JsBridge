@@ -609,12 +609,25 @@ class JsWebViewContext internal constructor(
             }
         try {
             return request.await()
-        } catch (error: Throwable) {
+        } catch (failure: Throwable) {
+            val error =
+                if (failure is JsWebViewContextNativeEvaluationException) {
+                    JsWebViewContextNativeEvaluationException(
+                        domain = failure.domain,
+                        code = failure.code,
+                        isResultTypeUnsupported = failure.isResultTypeUnsupported,
+                        operation = operation,
+                        diagnostics = diagnostics.snapshot(id),
+                        cause = failure,
+                    )
+                } else {
+                    failure
+                }
             if (error is JsWebViewContextTimeoutException) error.attachDiagnostics(diagnostics.snapshot(id))
             // A timeout or native failure leaves execution and refcounts uncertain. Retire the
             // context even if a reply arrives later; the submitted operation must not be retried.
             // This runs on the context's dispatcher after completed replies have been decoded.
-            if (nativeFailure || error is JsWebViewContextTimeoutException) {
+            if (nativeFailure || error is JsWebViewContextTimeoutException || error is JsWebViewContextNativeEvaluationException) {
                 // The close job records cleanup failures on the original error, including deferred native disposal.
                 runCatching { core.closeWithCause(error) }
             }
@@ -736,6 +749,11 @@ class JsWebViewContext internal constructor(
             withPendingRequests {
                 val pending = it[requestId] ?: return
                 if (duringPreparation && pending.isScriptPrepared) return
+                // WebKit can fail to convert its return value before the separate bridge reply arrives.
+                if (error is JsWebViewContextNativeEvaluationException && error.isResultTypeUnsupported) {
+                    pending.request.awaitBridgeReplyAfter(error)
+                    return
+                }
                 it.remove(requestId)
             }
         request?.complete?.invoke(Result.failure(error), true)
@@ -802,7 +820,11 @@ class JsWebViewContext internal constructor(
                 if (event == JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED) ready.complete(Result.success(Unit))
             }, { error ->
                 runtimeDiagnostics.record(JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED)
-                ready.complete(Result.failure(error))
+                if (error is JsWebViewContextNativeEvaluationException && error.isResultTypeUnsupported) {
+                    ready.awaitBridgeReplyAfter(error)
+                } else {
+                    ready.complete(Result.failure(error))
+                }
             })
             ready.await()
             return created
