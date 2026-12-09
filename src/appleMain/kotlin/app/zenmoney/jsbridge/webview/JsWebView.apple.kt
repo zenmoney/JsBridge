@@ -1,7 +1,6 @@
 package app.zenmoney.jsbridge.webview
 
 import app.zenmoney.jsbridge.JsWebViewBinding
-import app.zenmoney.jsbridge.JsWebViewContextDetachedException
 import app.zenmoney.jsbridge.JsWebViewRendererTerminationSignal
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.objcPtr
@@ -113,81 +112,16 @@ internal class AppleJsWebView(
         attachedContentControllers.removeObject(contentController)
     }
 
-    override fun disposeRuntimeOnWebViewThread(script: String) {
-        webView.evaluateJavaScript(script, null)
-    }
-
-    override fun initializeRuntime(onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit) {
-        onEvaluationEvent(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
-        runOnWebViewThread {
-            if (!isSessionActive) {
-                onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED)
-                return@runOnWebViewThread
-            }
-            onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED)
-            webView.evaluateJavaScript(createJsWebViewRuntimeScript(contextId) + "\n; true;") { result, error ->
-                onEvaluationEvent(
-                    if (error == null && (result as? NSNumber)?.boolValue == true) {
-                        JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED
-                    } else {
-                        JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED
-                    },
-                )
-            }
-        }
-    }
-
-    override fun evaluateJavaScript(script: String) {
-        // A queued command can reach WebKit after a replacement context installs its runtime.
-        evaluateInSession(
-            "if ($JS_WEB_VIEW_BRIDGE && $JS_WEB_VIEW_BRIDGE.sessionId === $contextId) { $script }",
-        )
-    }
-
-    override fun evaluateJavaScript(
+    override fun evaluateOnWebViewThread(
         script: String,
-        onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
-        onFailure: (Throwable) -> Unit,
+        onComplete: ((Boolean?, Throwable?) -> Unit)?,
     ) {
-        onEvaluationEvent(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
-        runOnWebViewThread {
-            if (!isSessionActive) {
-                onFailure(rendererTermination.terminationCause ?: IllegalStateException("JsWebView is closed"))
-                return@runOnWebViewThread
+        if (onComplete == null) {
+            webView.evaluateJavaScript(script, null)
+        } else {
+            webView.evaluateJavaScript(script) { result, error ->
+                onComplete((result as? NSNumber)?.boolValue, error?.let { IllegalStateException(it.localizedDescription) })
             }
-            val guardedScript =
-                // Keep Script scope: a function wrapper would make plugin var declarations local.
-                "if ($JS_WEB_VIEW_BRIDGE && " +
-                    "$JS_WEB_VIEW_BRIDGE.sessionId === $contextId) { $script\n; true; } else { false; }"
-            onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED)
-            webView.evaluateJavaScript(guardedScript) { result, error ->
-                onEvaluationEvent(
-                    if (error == null && (result as? NSNumber)?.boolValue == true) {
-                        JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED
-                    } else {
-                        JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED
-                    },
-                )
-                when {
-                    error != null -> {
-                        onFailure(IllegalStateException(error.localizedDescription))
-                    }
-
-                    (result as? NSNumber)?.boolValue == false -> {
-                        onFailure(JsWebViewContextDetachedException())
-                    }
-
-                    (result as? NSNumber)?.boolValue != true -> {
-                        onFailure(IllegalStateException("Unexpected JsWebView native execution result"))
-                    }
-                }
-            }
-        }
-    }
-
-    private fun evaluateInSession(script: String) {
-        runOnWebViewThread {
-            if (isSessionActive) webView.evaluateJavaScript(script, null)
         }
     }
 

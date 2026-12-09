@@ -1,9 +1,8 @@
 package app.zenmoney.jsbridge
 
+import app.zenmoney.jsbridge.webview.AbstractJsWebView
 import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_ANDROID_INTERFACE
 import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_BRIDGE
-import app.zenmoney.jsbridge.webview.TestJsWebView
-import app.zenmoney.jsbridge.webview.jsWebViewDisposeRuntimeScript
 import app.zenmoney.jsbridge.webview.jsWebViewRuntimeScript
 import app.zenmoney.jsbridge.webview.testJsWebViewContext
 import app.zenmoney.jsbridge.webview.withEngineBackedWebView
@@ -11,6 +10,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class JsWebViewLifecycleTest {
@@ -118,27 +118,56 @@ class JsWebViewLifecycleTest {
 
     @Test
     fun disposalFailureStillClosesWebView() {
-        var closed = false
-        val webView =
-            object : TestJsWebView() {
-                override var onMessage: (String) -> Unit = {}
+        val webView = ThrowingWebView()
+        repeat(2) {
+            assertSame(webView.failure, assertFailsWith<IllegalStateException> { webView.close() })
+        }
+        assertEquals(1, webView.closeCalls)
+    }
 
-                override fun evaluateJavaScript(script: String) {
-                    if (script == jsWebViewDisposeRuntimeScript) error("Cannot submit disposal")
-                    Regex(""",(\d+)\);$""").find(script)?.let {
-                        onMessage("""["r",${it.groupValues[1]},42]""")
-                    }
-                }
+    @Test
+    fun queuedNativeSubmissionExceptionReachesItsRequest() {
+        lateinit var runOnMain: () -> Unit
+        val webView = ThrowingWebView { runOnMain = it }
+        var reported: Throwable? = null
+        webView.evaluateJavaScript("42", {}) { reported = it }
+        runOnMain()
+        assertSame(webView.failure, reported)
+    }
 
-                override fun close() {
-                    closed = true
-                }
-            }
-        val context = testJsWebViewContext { webView }
-        context.evaluateScript("42").close()
-        assertFailsWith<IllegalStateException> { context.close() }
-        assertTrue(closed)
-        assertTrue(context.isClosed)
+    @Test
+    fun rendererTerminationSuppressesQueuedScriptsAndDisposalEvaluation() {
+        val renderer = JsWebViewRendererTerminationSignal()
+        val queue = mutableListOf<() -> Unit>()
+        val webView = ThrowingWebView(renderer) { queue += it }
+        webView.evaluateJavaScript("42")
+        renderer.notifyTerminated(IllegalStateException("Renderer terminated"))
+        queue.removeAt(0).invoke()
+        val closed = webView.closeAsync()
+        queue.single().invoke()
+        closed.getCompleted()
+        assertEquals(1, webView.closeCalls)
+    }
+
+    private class ThrowingWebView(
+        renderer: JsWebViewRendererTerminationSignal = JsWebViewRendererTerminationSignal(),
+        private val dispatch: (() -> Unit) -> Unit = { it() },
+    ) : AbstractJsWebView<Unit>(1, JsWebViewBinding(Unit, renderer), {}) {
+        val failure = IllegalStateException("Cannot submit evaluation")
+        var closeCalls = 0
+            private set
+        override var onMessage: (String) -> Unit = {}
+
+        override fun runOnWebViewThread(block: () -> Unit) = dispatch(block)
+
+        override fun evaluateOnWebViewThread(
+            script: String,
+            onComplete: ((Boolean?, Throwable?) -> Unit)?,
+        ): Unit = throw failure
+
+        override fun closeOnWebViewThread() {
+            closeCalls++
+        }
     }
 
     private fun ownedCount(context: JsContext): Int = context.createNumber(0).use { it.core.indexInScope }

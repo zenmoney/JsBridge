@@ -242,8 +242,10 @@ private class DeferredCloseWebView : TestJsWebView() {
     var closeCalls = 0
         private set
 
-    override fun initializeRuntime(onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit) =
-        onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
+    override fun initializeRuntime(
+        onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
+        onFailure: (Throwable) -> Unit,
+    ) = onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
 
     override fun evaluateJavaScript(script: String) {
         val requestId = checkNotNull(Regex(""",(\d+)\);$""").find(script)).groupValues[1]

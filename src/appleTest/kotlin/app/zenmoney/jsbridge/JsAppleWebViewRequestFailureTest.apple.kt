@@ -4,6 +4,8 @@ import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_BRIDGE
 import app.zenmoney.jsbridge.webview.createTestWebViewRequest
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.coroutines.Job
+import platform.CoreFoundation.CFRunLoopGetMain
+import platform.CoreFoundation.CFRunLoopPerformBlock
 import platform.CoreFoundation.CFRunLoopRunInMode
 import platform.CoreFoundation.kCFRunLoopDefaultMode
 import platform.CoreGraphics.CGRectMake
@@ -31,6 +33,22 @@ import kotlin.time.TimeSource
 
 @OptIn(ExperimentalForeignApi::class)
 class JsAppleWebViewRequestFailureTest {
+    @Test
+    fun nestedEvaluationWakesBothCallersDuringRuntimeInstallation() {
+        onMain {
+            JsWebViewContext().use { context ->
+                var nested: Result<Int>? = null
+                CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopDefaultMode) {
+                    nested = runCatching { context.evaluateScript("7 * 6").use { it.int } }
+                }
+                val start = TimeSource.Monotonic.markNow()
+                assertEquals(43, context.evaluateScript("40 + 3").use { it.int })
+                assertEquals(42, checkNotNull(nested).getOrThrow())
+                assertTrue(start.elapsedNow().inWholeSeconds < 5, "The outer caller waited for the 10-second timeout")
+            }
+        }
+    }
+
     @Test
     fun timeoutReturnsWhileMainIsBlockedAndReplacementCanReuseWebView() {
         onMain {

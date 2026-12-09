@@ -19,6 +19,90 @@ import kotlin.time.TestTimeSource
 
 class JsWebViewRequestFailureTest {
     @Test
+    fun nestedRequestsEachReportTheirOwnRuntimeInstallationTimeout() {
+        val clock = TestTimeSource()
+        val webView = FailureReportingWebView { _, _ -> error("Submitted before runtime installation") }
+        testJsWebViewContext(clock) { webView }.use { context ->
+            lateinit var nested: JsWebViewContextTimeoutException
+            webView.install = { _, _ ->
+                clock += 10_000.milliseconds
+                nested = assertFailsWith<JsWebViewContextTimeoutException> { jsScoped(context) { context.globalThis["value"] } }
+            }
+
+            val outer = assertFailsWith<JsWebViewContextTimeoutException> { context.evaluateScript("42") }
+            assertEquals("eval", outer.operation)
+            assertEquals(1, assertNotNull(outer.diagnostics).requestId)
+            assertEquals("get", nested.operation)
+            assertEquals(2, assertNotNull(nested.diagnostics).requestId)
+            assertEquals("context-initialization", outer.diagnostics?.phase)
+            assertEquals("context-initialization", nested.diagnostics?.phase)
+            context.invokeOnClose { assertSame(nested, it) }
+        }
+    }
+
+    @Test
+    fun firstRequestNeedsAReplyFromItsOwnRuntime() {
+        val clock = TestTimeSource()
+        val webView = FailureReportingWebView { _, _ -> error("Submitted before runtime installation") }
+        webView.install = { _, _ ->
+            webView.onMessage("""["i",2147483647]""")
+            clock += 10_000.milliseconds
+        }
+        testJsWebViewContext(clock) { webView }.use { context ->
+            val failure = assertFailsWith<JsWebViewContextTimeoutException> { context.evaluateScript("42") }
+            assertEquals("eval", failure.operation)
+            assertEquals("context-initialization", assertNotNull(failure.diagnostics).phase)
+            assertTrue(webView.closed)
+        }
+    }
+
+    @Test
+    fun runtimeBridgeReplyCanArriveBeforeNativeCompletion() {
+        var submissions = 0
+        val webView =
+            FailureReportingWebView { script, _ ->
+                submissions++
+                reply(script, 42)
+            }
+        createContext(webView).use { context ->
+            webView.install = { _, _ -> webView.onMessage("""["i",${context.id}]""") }
+            assertEquals(42, context.evaluateScript("42").use { it.int })
+            assertEquals(1, submissions)
+        }
+    }
+
+    @Test
+    fun runtimeDiagnosticsFollowNativeEvaluationAfterTheBridgeIsReady() {
+        for (nativeFailure in listOf(false, true)) {
+            val clock = TestTimeSource()
+            val webView = FailureReportingWebView { _, _ -> clock += 10_001.milliseconds }
+            testJsWebViewContext(clock) { webView }.use { context ->
+                webView.install = { record, onFailure ->
+                    record(JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED)
+                    webView.onMessage("""["i",${context.id}]""")
+                    if (nativeFailure) onFailure(IllegalStateException("Native evaluation failed"))
+                }
+
+                val timeout = assertFailsWith<JsWebViewContextTimeoutException> { context.evaluateScript("42") }
+                val expectedEvent = if (nativeFailure) "native-evaluation-failed" else "native-evaluation-requested"
+                assertEquals(expectedEvent, assertNotNull(timeout.diagnostics).runtimeLastEvent)
+            }
+        }
+    }
+
+    @Test
+    fun failedRuntimeInstallationRetiresTheContextBeforeSubmission() {
+        val original = IllegalStateException("Runtime installation failed")
+        val webView = FailureReportingWebView { _, _ -> error("Submitted after failed runtime installation") }
+        webView.install = { _, onFailure -> onFailure(original) }
+        createContext(webView).use { context ->
+            assertSame(original, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
+            assertObservedFailure(context, original)
+            assertTrue(webView.closed)
+        }
+    }
+
+    @Test
     fun rendererTerminationAfterReplyPreservesTheValueOrTheOriginalCloseCause() =
         runTest {
             val loop = JsEventLoop(coroutineContext)
@@ -107,6 +191,21 @@ class JsWebViewRequestFailureTest {
         val webView = FailureReportingWebView { _, _ -> error("Submitted to a dead renderer") }
         assertTrue(webView.rendererTermination.notifyTerminated(failure))
         assertFalse(webView.rendererTermination.notifyTerminated(IllegalStateException("Duplicate notification")))
+        testJsWebViewContext { webView }.use { context ->
+            assertSame(failure, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
+            assertTrue(context.isClosed)
+        }
+    }
+
+    @Test
+    fun terminationAfterWrappingSkipsPendingScriptSubmission() {
+        val failure = IllegalStateException("Renderer terminated")
+        val webView =
+            FailureReportingWebView { script, _ ->
+                check(script != "prepared")
+                onMessage("""["x",1,"prepared"]""")
+                rendererTermination.notifyTerminated(failure)
+            }
         testJsWebViewContext { webView }.use { context ->
             assertSame(failure, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
             assertTrue(context.isClosed)
@@ -529,18 +628,19 @@ class JsWebViewRequestFailureTest {
     @Test
     fun preparedScriptExecutesOnceAndOwnsItsNativeFailureCallback() {
         var executions = 0
-        var reply: (() -> Unit)? = null
+        lateinit var failPreparation: (Throwable) -> Unit
         val webView =
             FailureReportingWebView { script, onFailure ->
                 if (script == "prepared") {
                     executions++
-                    reply = { onMessage("""["r",1,42]""") }
+                    failPreparation(IllegalStateException("Late preparation failure during execution"))
+                    onMessage("""["r",1,42]""")
+                    onMessage("""["x",1,"prepared"]""")
                 } else {
+                    failPreparation = onFailure
                     onMessage("""["x",1,"prepared"]""")
                     onMessage("""["x",1,"prepared"]""")
-                    onFailure(IllegalStateException("Late preparation failure"))
-                    checkNotNull(reply).invoke()
-                    onMessage("""["x",1,"prepared"]""")
+                    onFailure(IllegalStateException("Late preparation failure before execution"))
                 }
             }
         createContext(webView).use { context ->
@@ -637,6 +737,17 @@ private class FailureReportingWebView(
 
     var reportEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit = {}
         private set
+
+    var install: ((JsWebViewEvaluationEvent) -> Unit, (Throwable) -> Unit) -> Unit = { record, _ ->
+        record(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
+    }
+
+    override fun initializeRuntime(
+        onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
+        onFailure: (Throwable) -> Unit,
+    ) {
+        install(onEvaluationEvent, onFailure)
+    }
 
     override fun evaluateJavaScript(script: String) = Unit
 

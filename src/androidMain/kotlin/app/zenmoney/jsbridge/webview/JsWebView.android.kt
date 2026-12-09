@@ -10,7 +10,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import app.zenmoney.jsbridge.AndroidMainThread
 import app.zenmoney.jsbridge.JsWebViewBinding
-import app.zenmoney.jsbridge.JsWebViewContextDetachedException
 import app.zenmoney.jsbridge.jsPromiseRejectionTrackingScript
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
@@ -115,75 +114,14 @@ internal class AndroidJsWebView(
 
     override fun runOnWebViewThread(block: () -> Unit) = AndroidMainThread.dispatch(block)
 
-    override fun disposeRuntimeOnWebViewThread(script: String) {
-        webView.evaluateJavascript(script, null)
-    }
-
-    override fun initializeRuntime(onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit) {
-        onEvaluationEvent(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
-        AndroidMainThread.dispatch {
-            if (!isSessionActive) {
-                onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED)
-                return@dispatch
-            }
-            onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED)
-            webView.evaluateJavascript(createJsWebViewRuntimeScript(session.id) + "\n; true;") { result ->
-                onEvaluationEvent(
-                    if (result == "true") {
-                        JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED
-                    } else {
-                        JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED
-                    },
-                )
-            }
-        }
-    }
-
-    override fun evaluateJavaScript(script: String) {
-        // A command already queued in WebView must not operate on a replacement runtime.
-        evaluateInSession(
-            "if ($JS_WEB_VIEW_BRIDGE && $JS_WEB_VIEW_BRIDGE.sessionId === ${session.id}) { $script }",
-        )
-    }
-
-    override fun evaluateJavaScript(
+    override fun evaluateOnWebViewThread(
         script: String,
-        onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
-        onFailure: (Throwable) -> Unit,
+        onComplete: ((Boolean?, Throwable?) -> Unit)?,
     ) {
-        onEvaluationEvent(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
-        AndroidMainThread.dispatch {
-            if (!isSessionActive) {
-                onFailure(rendererTermination.terminationCause ?: IllegalStateException("JsWebView is closed"))
-                return@dispatch
-            }
-            // Preserve Script scope and report a missing session even when no bridge reply can arrive.
-            val guardedScript =
-                "if ($JS_WEB_VIEW_BRIDGE && " +
-                    "$JS_WEB_VIEW_BRIDGE.sessionId === ${session.id}) { $script\n; true; } else { false; }"
-            onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED)
-            webView.evaluateJavascript(guardedScript) { result ->
-                onEvaluationEvent(
-                    if (result == "true") {
-                        JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED
-                    } else {
-                        JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED
-                    },
-                )
-                when (result) {
-                    "true" -> Unit
-                    "false" -> onFailure(JsWebViewContextDetachedException())
-                    else -> onFailure(IllegalStateException("JsWebView native JavaScript execution failed"))
-                }
-            }
-        }
-    }
-
-    private fun evaluateInSession(script: String) {
-        AndroidMainThread.dispatch {
-            if (isSessionActive) {
-                webView.evaluateJavascript(script, null)
-            }
+        if (onComplete == null) {
+            webView.evaluateJavascript(script, null)
+        } else {
+            webView.evaluateJavascript(script) { result -> onComplete(result?.toBooleanStrictOrNull(), null) }
         }
     }
 }

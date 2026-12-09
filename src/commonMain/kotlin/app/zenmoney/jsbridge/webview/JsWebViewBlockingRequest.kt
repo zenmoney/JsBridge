@@ -20,20 +20,41 @@ internal class JsWebViewBlockingRequest<T>(
     private val waitForSignal: ((Long) -> Unit)? = null,
 ) {
     private val lock = Lock()
-    private val signal = JsWebViewRequestSignal()
+
+    // A nested main run loop can have several callers waiting for runtime installation.
+    private var waiters = emptyList<JsWebViewRequestSignal>()
     private var result: Result<T>? = null
-    private var waiting = false
+    private var pendingScriptSubmission: (() -> Unit)? = null
+
+    val operation: String get() = diagnostics.operation
 
     fun complete(result: Result<T>) {
         val wake =
             lock.withLock {
                 if (this.result != null) return
-                // Successful requests do not publish diagnostics; freeze timings only for failures.
-                if (result.isFailure) diagnostics.complete()
-                this.result = result
-                waiting
+                publishResult(result)
             }
-        if (wake) signal.signal()
+        wake.forEach { it.signal() }
+    }
+
+    // Called under lock. The immutable snapshot can be notified after releasing the lock.
+    private fun publishResult(result: Result<T>): List<JsWebViewRequestSignal> {
+        if (result.isFailure) diagnostics.complete()
+        pendingScriptSubmission = null
+        this.result = result
+        return waiters
+    }
+
+    // A native wrapping reply can arrive before or during await(). The synchronous caller
+    // decodes and submits the script on its own thread, even when its event loop is blocked.
+    fun submitScriptOnWaitingThread(submit: () -> Unit) {
+        val wake =
+            lock.withLock {
+                if (result != null) return
+                pendingScriptSubmission = submit
+                waiters
+            }
+        wake.forEach { it.signal() }
     }
 
     fun beginRequest(scriptChars: Int): ((JsWebViewEvaluationEvent) -> Unit)? = beginPhase { beginRequest(scriptChars) }
@@ -45,49 +66,64 @@ internal class JsWebViewBlockingRequest<T>(
     ): (
         (JsWebViewEvaluationEvent) -> Unit
     )? {
-        var wake = false
+        var wake = emptyList<JsWebViewRequestSignal>()
         val observer =
             lock.withLock {
                 if (result != null) return null
-                wake = waiting
+                wake = waiters
                 diagnostics.begin()
             }
-        if (wake) signal.signal()
+        wake.forEach { it.signal() }
         return observer
     }
 
     fun await(): T {
+        val signal =
+            lock.withLock {
+                result?.let { return it.getOrThrow() }
+                JsWebViewRequestSignal().also { waiters = waiters + it }
+            }
+        try {
+            return awaitResult(signal)
+        } finally {
+            lock.withLock { waiters = waiters - signal }
+        }
+    }
+
+    private fun awaitResult(signal: JsWebViewRequestSignal): T {
         while (true) {
+            var submit: (() -> Unit)? = null
             val wait =
                 lock.withLock {
                     result?.let { return it.getOrThrow() }
-                    diagnostics.beginWait().also { waiting = true }
+                    submit = pendingScriptSubmission
+                    if (submit != null) {
+                        pendingScriptSubmission = null
+                        return@withLock null
+                    }
+                    diagnostics.beginWait()
                 }
+            if (wait == null) {
+                checkNotNull(submit).invoke()
+                continue
+            }
             try {
                 if (wait.timeoutMillis > 0) {
                     if (waitForSignal == null) signal.await(wait.timeoutMillis) else waitForSignal.invoke(wait.timeoutMillis)
                 }
             } catch (failure: Throwable) {
+                // Even interruption of the native wait must not mask an already published reply.
+                complete(Result.failure(failure))
+                return lock.withLock { checkNotNull(result).getOrThrow() }
+            }
+            val wake =
                 lock.withLock {
-                    waiting = false
-                    // Even interruption of the native wait must not mask an already published reply.
                     result?.let { return it.getOrThrow() }
-                    diagnostics.complete()
-                    result = Result.failure(failure)
-                }
-                throw failure
-            }
-            lock.withLock {
-                waiting = false
-                // Result, phase transition and timeout are serialized by this same lock.
-                result?.let { return it.getOrThrow() }
-                if (!diagnostics.shouldWaitAgain(wait)) {
+                    if (pendingScriptSubmission != null || diagnostics.shouldWaitAgain(wait)) return@withLock emptyList()
                     val failure = JsWebViewContextTimeoutException(diagnostics.operation)
-                    diagnostics.complete()
-                    result = Result.failure(failure)
-                    throw failure
+                    publishResult(Result.failure(failure))
                 }
-            }
+            wake.forEach { it.signal() }
         }
     }
 }

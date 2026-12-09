@@ -1,6 +1,7 @@
 package app.zenmoney.jsbridge.webview
 
 import app.zenmoney.jsbridge.JsWebViewBinding
+import app.zenmoney.jsbridge.JsWebViewContextDetachedException
 import app.zenmoney.jsbridge.JsWebViewRendererTerminationSignal
 import co.touchlab.stately.concurrency.Lock
 import co.touchlab.stately.concurrency.withLock
@@ -18,7 +19,10 @@ internal interface JsWebView : AutoCloseable {
     val rendererTermination: JsWebViewRendererTerminationSignal
     var onMessage: (String) -> Unit
 
-    fun initializeRuntime(onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit)
+    fun initializeRuntime(
+        onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
+        onFailure: (Throwable) -> Unit,
+    )
 
     /**
      * Invalidates queued work immediately, as [close] does.
@@ -37,7 +41,7 @@ internal interface JsWebView : AutoCloseable {
 }
 
 internal abstract class AbstractJsWebView<T : Any>(
-    protected val contextId: Int,
+    private val contextId: Int,
     private val binding: JsWebViewBinding<T>,
     private val releaseWebView: (JsWebViewBinding<T>) -> Unit,
 ) : JsWebView {
@@ -60,12 +64,15 @@ internal abstract class AbstractJsWebView<T : Any>(
     private val canEvaluateJavaScript: Boolean
         get() = !rendererTermination.isTerminated && isCurrentSession
 
-    protected val isSessionActive: Boolean
+    private val isSessionActive: Boolean
         get() = !isClosed && canEvaluateJavaScript
 
     protected abstract fun runOnWebViewThread(block: () -> Unit)
 
-    protected abstract fun disposeRuntimeOnWebViewThread(script: String)
+    protected abstract fun evaluateOnWebViewThread(
+        script: String,
+        onComplete: ((result: Boolean?, error: Throwable?) -> Unit)?,
+    )
 
     protected abstract fun closeOnWebViewThread()
 
@@ -75,7 +82,7 @@ internal abstract class AbstractJsWebView<T : Any>(
                 if (isClosed) return closeCompletion
                 isClosed = true
                 onMessage = {}
-                val disposeScript = "$sessionGuard $jsWebViewDisposeRuntimeScript }"
+                val disposeScript = guardScript(jsWebViewDisposeRuntimeScript)
                 // Publish pending cleanup before another close returns and the caller can reuse the view.
                 JsWebViewDeferredCleanup.enqueue {
                     closeCompletion.completeWith(runCatching { disposeOnWebViewThread(disposeScript) })
@@ -89,7 +96,7 @@ internal abstract class AbstractJsWebView<T : Any>(
     private fun disposeOnWebViewThread(disposeScript: String) {
         AutoCloseable { releaseWebView(binding) }.use {
             try {
-                if (canEvaluateJavaScript) disposeRuntimeOnWebViewThread(disposeScript)
+                if (canEvaluateJavaScript) evaluateOnWebViewThread(disposeScript, null)
             } finally {
                 closeOnWebViewThread()
             }
@@ -99,6 +106,68 @@ internal abstract class AbstractJsWebView<T : Any>(
     final override fun close() {
         val completion = closeAsync()
         if (completion.isCompleted) completion.getCompleted()
+    }
+
+    private fun guardScript(script: String): String = "$sessionGuard $script }"
+
+    final override fun initializeRuntime(
+        onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
+        onFailure: (Throwable) -> Unit,
+    ) = submit(createJsWebViewRuntimeScript(contextId), onEvaluationEvent, onFailure) { result ->
+        if (result == true) null else IllegalStateException("JsWebView runtime installation failed")
+    }
+
+    final override fun evaluateJavaScript(script: String) {
+        val guardedScript = guardScript(script)
+        runOnWebViewThread {
+            if (isSessionActive) evaluateOnWebViewThread(guardedScript, null)
+        }
+    }
+
+    final override fun evaluateJavaScript(
+        script: String,
+        onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
+        onFailure: (Throwable) -> Unit,
+    ) {
+        // Keep Script scope so plugin var declarations remain visible to the next evaluation.
+        val guardedScript = "$sessionGuard $script\n; true; } else { false; }"
+        submit(guardedScript, onEvaluationEvent, onFailure) { result ->
+            when (result) {
+                true -> null
+                false -> JsWebViewContextDetachedException()
+                null -> IllegalStateException("Unexpected JsWebView native execution result")
+            }
+        }
+    }
+
+    private fun submit(
+        script: String,
+        onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
+        onFailure: (Throwable) -> Unit,
+        failureForResult: (Boolean?) -> Throwable?,
+    ) {
+        onEvaluationEvent(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
+        runOnWebViewThread {
+            if (!isSessionActive) {
+                onFailure(rendererTermination.terminationCause ?: IllegalStateException("JsWebView is closed"))
+                return@runOnWebViewThread
+            }
+            onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED)
+            val onComplete = { result: Boolean?, error: Throwable? ->
+                val failure = error ?: failureForResult(result)
+                if (failure == null) {
+                    onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
+                } else {
+                    onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED)
+                    onFailure(failure)
+                }
+            }
+            try {
+                evaluateOnWebViewThread(script, onComplete)
+            } catch (error: Exception) {
+                onComplete(null, error)
+            }
+        }
     }
 }
 

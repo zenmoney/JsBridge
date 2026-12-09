@@ -175,10 +175,10 @@ internal fun assertNativeWebViewEvaluationEvents(webView: JsWebView) {
             )
         val runtimeEvents = mutableListOf<JsWebViewEvaluationEvent>()
         val ready = createTestWebViewRequest<Unit>("runtime installation events test")
-        webView.initializeRuntime { event ->
+        webView.initializeRuntime({ event ->
             runtimeEvents.add(event)
             if (event >= JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED) ready.complete(Result.success(Unit))
-        }
+        }, { failure -> ready.complete(Result.failure(failure)) })
         ready.await()
         assertEquals(expected, runtimeEvents)
 

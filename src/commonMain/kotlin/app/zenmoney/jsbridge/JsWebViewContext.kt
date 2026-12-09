@@ -37,8 +37,8 @@ private class JsWebViewPendingRequest(
     val request: JsWebViewBlockingRequest<JsWebViewProtocolValue>,
     val complete: JsWebViewRequestCompletion,
 ) {
-    // Set before submitting the wrapped script to reject duplicate wrapping replies and late preparation failures.
-    var evaluationStarted = false
+    // Only the first wrapping reply may schedule execution or supersede a preparation failure.
+    var isScriptPrepared = false
 }
 private typealias JsWebViewPendingRequests = MutableIntObjectMap<JsWebViewPendingRequest>
 
@@ -79,10 +79,18 @@ class JsWebViewContext internal constructor(
     private var createAdapter: ((JsWebViewCreation) -> JsWebView)? = createAdapter
     private var creatingWebView: JsWebViewCreation? = null
     private var webView: JsWebView? = null
+
+    @Volatile
+    private var runtimeReady: JsWebViewBlockingRequest<Unit>? = null
     private val runtimeDiagnostics = JsWebViewEvaluationDiagnostics()
     private val webViewMessageHandler =
         JsWebViewMessageHandler(
             object : JsWebViewMessageHandler.Listener {
+                override fun onRuntimeReady(sessionId: Int) {
+                    if (sessionId != id) return
+                    runtimeReady?.complete(Result.success(Unit))
+                }
+
                 override fun onSuccess(
                     requestId: Int,
                     result: JsWebViewProtocolValue,
@@ -147,24 +155,25 @@ class JsWebViewContext internal constructor(
 
                 override fun onScriptWrapped(
                     requestId: Int,
-                    wrappedScript: String,
+                    readScript: () -> String,
                 ) {
-                    // The page only parses the source. The native WebView compiles and executes it,
-                    // so CSP never needs to permit eval or Function in the page.
-                    try {
-                        val onEvaluationEvent =
-                            withPendingRequests {
-                                val pending = it[requestId] ?: return@withPendingRequests null
-                                if (pending.evaluationStarted) return@withPendingRequests null
-                                pending.request.beginScriptExecution(wrappedScript.length)?.also {
-                                    pending.evaluationStarted = true
-                                }
-                            } ?: return
-                        webView?.evaluateJavaScript(wrappedScript, onEvaluationEvent) { error ->
+                    val request =
+                        withPendingRequests {
+                            val pending = it[requestId] ?: return
+                            if (pending.isScriptPrepared) return
+                            pending.isScriptPrepared = true
+                            pending.request
+                        }
+                    request.submitScriptOnWaitingThread {
+                        try {
+                            val script = readScript()
+                            val onEvaluationEvent = request.beginScriptExecution(script.length) ?: return@submitScriptOnWaitingThread
+                            webView?.evaluateJavaScript(script, onEvaluationEvent) { error ->
+                                onNativeEvaluationFailure(requestId, error)
+                            }
+                        } catch (error: Throwable) {
                             completeRequest(requestId, Result.failure(error), nativeFailure = true)
                         }
-                    } catch (error: Throwable) {
-                        completeRequest(requestId, Result.failure(error), nativeFailure = true)
                     }
                 }
             },
@@ -186,7 +195,8 @@ class JsWebViewContext internal constructor(
     init {
         invokeOnClose {
             pendingRequestsLock.withLock { creatingWebView }?.cancelIfNotStarted()
-            cancelPendingRequests(withPendingRequests { it.drainCompletions() })
+            runtimeReady?.complete(Result.failure(IllegalStateException("JsContext is closed")))
+            cancelPendingRequests()
         }
     }
 
@@ -675,8 +685,8 @@ class JsWebViewContext internal constructor(
             try {
                 getOrCreateWebView()
             } catch (error: Throwable) {
+                failRequestsWaitingForRuntime(error)
                 if (request == null) throw error
-                completeRequest(requestId, Result.failure(error), nativeFailure = true)
                 return
             }
         val changes =
@@ -698,7 +708,7 @@ class JsWebViewContext internal constructor(
                 initializedWebView.evaluateJavaScript(script, onEvaluationEvent) { error ->
                     // A completed reply has already removed its request. A later native completion
                     // must not replace that reply or invalidate its context.
-                    completeRequest(requestId, Result.failure(error), nativeFailure = true, preparationFailure = true)
+                    onNativeEvaluationFailure(requestId, error, duringPreparation = true)
                 }
             }
         } catch (e: Throwable) {
@@ -712,39 +722,65 @@ class JsWebViewContext internal constructor(
         requestId: Int,
         result: Result<JsWebViewProtocolValue>,
         nativeFailure: Boolean = false,
-        preparationFailure: Boolean = false,
     ) {
-        val request =
-            withPendingRequests {
-                // A prepared script has already advanced to its own native execution callback.
-                if (preparationFailure && it[requestId]?.evaluationStarted == true) return@withPendingRequests null
-                it.remove(requestId)
-            }
+        val request = withPendingRequests { it.remove(requestId) }
         request?.complete?.invoke(result, nativeFailure)
     }
 
-    private fun cancelPendingRequests(requests: List<JsWebViewRequestCompletion>) {
-        requests.forEach {
-            it(Result.failure(IllegalStateException("JsContext is closed")), false)
+    private fun onNativeEvaluationFailure(
+        requestId: Int,
+        error: Throwable,
+        duringPreparation: Boolean = false,
+    ) {
+        val request =
+            withPendingRequests {
+                val pending = it[requestId] ?: return
+                if (duringPreparation && pending.isScriptPrepared) return
+                it.remove(requestId)
+            }
+        request?.complete?.invoke(Result.failure(error), true)
+    }
+
+    private fun failRequestsWaitingForRuntime(error: Throwable) {
+        // Claim every request before a nested caller can close the context and mask the cause.
+        for (pending in takePendingRequests()) {
+            val cause =
+                when (error) {
+                    is JsWebViewContextTimeoutException -> JsWebViewContextTimeoutException(pending.request.operation)
+                    else -> error
+                }
+            pending.complete(Result.failure(cause), true)
         }
     }
 
-    private fun JsWebViewPendingRequests.drainCompletions(): List<JsWebViewRequestCompletion> =
-        buildList(size) { forEachValue { add(it.complete) } }.also { clear() }
+    private fun cancelPendingRequests() {
+        for (pending in takePendingRequests()) {
+            pending.complete(Result.failure(IllegalStateException("JsContext is closed")), false)
+        }
+    }
+
+    private fun takePendingRequests(): List<JsWebViewPendingRequest> =
+        withPendingRequests { requests ->
+            buildList(requests.size) { requests.forEachValue { add(it) } }.also { requests.clear() }
+        }
 
     private fun getOrCreateWebView(): JsWebView {
         check(!core.isClosed) { "JsContext is closed" }
-        webView?.let { existing ->
+        val existing = webView
+        if (existing != null) {
             existing.rendererTermination.terminationCause?.let { throw it }
+            runtimeReady?.await()
             return existing
         }
         val creation = JsWebViewCreation(id)
+        val ready = JsWebViewBlockingRequest<Unit>(JsWebViewRequestDiagnostics(id, "initializeRuntime", runtimeDiagnostics, timeSource))
         val acquire =
             pendingRequestsLock.withLock {
                 check(!core.isClosed) { "JsContext is closed" }
                 checkNotNull(createAdapter) { "JsWebView factory has already been used" }.also {
                     createAdapter = null
                     creatingWebView = creation
+                    runtimeReady = ready
                 }
             }
         try {
@@ -761,17 +797,26 @@ class JsWebViewContext internal constructor(
             created.rendererTermination.terminationCause?.let { throw it }
             check(!core.isClosed) { "JsContext is closed" }
             runtimeDiagnostics.record(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
-            created.initializeRuntime(runtimeDiagnostics::record)
+            created.initializeRuntime({ event ->
+                runtimeDiagnostics.record(event)
+                if (event == JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED) ready.complete(Result.success(Unit))
+            }, { error ->
+                runtimeDiagnostics.record(JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED)
+                ready.complete(Result.failure(error))
+            })
+            ready.await()
             return created
         } finally {
             creation.cancelIfNotStarted()
+            runtimeReady = null
         }
     }
 
     private fun onRendererTerminated(error: Throwable) {
         core.recordCloseCause(error)
-        val requests = withPendingRequests { it.drainCompletions() }
-        requests.forEach { it(Result.failure(error), true) }
+        val requests = takePendingRequests()
+        runtimeReady?.complete(Result.failure(error))
+        requests.forEach { it.complete(Result.failure(error), true) }
         // Only the owning thread may release JS handles. An unattached context observes the failure on its next request.
         val loop = core.eventLoop ?: return
         if (blockingCallDepth == 0) {

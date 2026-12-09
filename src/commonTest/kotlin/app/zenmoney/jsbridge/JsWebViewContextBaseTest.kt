@@ -25,6 +25,26 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
     protected open fun runBrowserTimerTest(block: suspend TestScope.() -> Unit) = runTest { block() }
 
     @Test
+    fun executesALargeScriptInTheSameSessionTwice() {
+        val script = "/*" + "x".repeat(2_000_000) + "*/\nglobalThis.count = (globalThis.count || 0) + 1; count"
+        assertEquals(1, context.evaluateScript(script).use { it.int })
+        assertEquals(2, context.evaluateScript(script).use { it.int })
+    }
+
+    @Test
+    fun nativeCallbackReadsStateAndCallsJsOnTheSameContext() =
+        runTestWithEventLoop {
+            context.globalThis["readAndCall"] =
+                JsFunction(context) { args ->
+                    val increment = args.single() as JsFunction
+                    increment(context.globalThis["b"])
+                }
+
+            val result = context.evaluateScript("globalThis.b = 41; readAndCall(x => x + 1)")
+            assertEquals(42, result.use { it.awaitEscaped().use { value -> value.int } })
+        }
+
+    @Test
     fun closeObserverIgnoresJavaScriptErrorsCallbacksAndConversions() =
         runTestWithEventLoop {
             val observed = mutableListOf<Throwable?>()

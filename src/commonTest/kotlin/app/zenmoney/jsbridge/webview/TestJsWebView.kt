@@ -14,6 +14,8 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.completeWith
 import kotlin.time.TimeSource
 
+internal val jsWebViewRuntimeScript: String by lazy { "$jsWebViewRuntimeInstaller(null);" }
+
 internal fun testJsWebViewContext(
     timeSource: TimeSource = TimeSource.Monotonic,
     createWebView: () -> JsWebView,
@@ -23,7 +25,10 @@ internal abstract class TestJsWebView : JsWebView {
     override val rendererTermination = JsWebViewRendererTerminationSignal()
     override var onMessage: (String) -> Unit = {}
 
-    override fun initializeRuntime(onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit) {
+    override fun initializeRuntime(
+        onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
+        onFailure: (Throwable) -> Unit,
+    ) {
         evaluateJavaScript(jsWebViewRuntimeScript)
         onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
     }

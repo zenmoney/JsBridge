@@ -36,6 +36,7 @@ internal enum class JsWebViewProtocolCode(
     COMMAND_COMPLETE_NATIVE_CALLBACK("+"),
     COMMAND_FAIL_NATIVE_CALLBACK("-"),
 
+    CALLBACK_RUNTIME_READY("i"),
     CALLBACK_RESULT("r"),
     CALLBACK_ERROR("e"),
     CALLBACK_FUNCTION("f"),
@@ -395,6 +396,8 @@ internal class JsWebViewMessageHandler(
     private val listener: Listener,
 ) {
     internal interface Listener {
+        fun onRuntimeReady(sessionId: Int) {}
+
         fun onSuccess(
             requestId: Int,
             result: JsWebViewProtocolValue,
@@ -422,7 +425,7 @@ internal class JsWebViewMessageHandler(
 
         fun onScriptWrapped(
             requestId: Int,
-            wrappedScript: String,
+            readScript: () -> String,
         ): Unit = error("Unexpected wrapped script")
     }
 
@@ -441,15 +444,16 @@ internal class JsWebViewMessageHandler(
                 val requestId = request.decodedProtocolInt()
                 index = message.expectJsonChar(request.decodedProtocolIndex(), ',')
                 val valueStart = message.skipJsonWhitespace(index)
-                index = message.decodeProtocolValueEnd(valueStart)
-                val value = JsWebViewProtocolValue.fromEncoded(message.substring(valueStart, index))
-                message.expectProtocolMessageEnd(index)
                 if (type == JsWebViewProtocolCode.CALLBACK_SCRIPT_WRAPPED) {
-                    listener.onScriptWrapped(requestId, value.decodeString())
-                } else if (type == JsWebViewProtocolCode.CALLBACK_RESULT) {
-                    listener.onSuccess(requestId, value)
+                    // Only the request header is needed on the native message thread.
+                    listener.onScriptWrapped(requestId) { message.readCallbackValue(valueStart).decodeString() }
                 } else {
-                    listener.onFailure(requestId, value)
+                    val value = message.readCallbackValue(valueStart)
+                    if (type == JsWebViewProtocolCode.CALLBACK_RESULT) {
+                        listener.onSuccess(requestId, value)
+                    } else {
+                        listener.onFailure(requestId, value)
+                    }
                 }
             }
 
@@ -506,6 +510,12 @@ internal class JsWebViewMessageHandler(
                 listener.onPromiseExecutor(executorCallbackId, resolve, reject)
             }
 
+            JsWebViewProtocolCode.CALLBACK_RUNTIME_READY -> {
+                val session = message.decodePackedProtocolInt(index)
+                message.expectProtocolMessageEnd(session.decodedProtocolIndex())
+                listener.onRuntimeReady(session.decodedProtocolInt())
+            }
+
             JsWebViewProtocolCode.CALLBACK_DEALLOCATE -> {
                 val handle = message.decodePackedProtocolInt(index)
                 index = handle.decodedProtocolIndex()
@@ -528,6 +538,7 @@ private fun String.decodePackedProtocolCallbackType(startIndex: Int): Long {
     }
     val type =
         when (this[index + 1]) {
+            JsWebViewProtocolCode.CALLBACK_RUNTIME_READY.value[0] -> JsWebViewProtocolCode.CALLBACK_RUNTIME_READY
             JsWebViewProtocolCode.CALLBACK_RESULT.value[0] -> JsWebViewProtocolCode.CALLBACK_RESULT
             JsWebViewProtocolCode.CALLBACK_ERROR.value[0] -> JsWebViewProtocolCode.CALLBACK_ERROR
             JsWebViewProtocolCode.CALLBACK_FUNCTION.value[0] -> JsWebViewProtocolCode.CALLBACK_FUNCTION
@@ -537,6 +548,12 @@ private fun String.decodePackedProtocolCallbackType(startIndex: Int): Long {
             else -> throw IllegalArgumentException("Unknown JsWebView callback kind at ${index + 1}")
         }
     return ((index + 3).toLong() shl 32) or type.ordinal.toLong()
+}
+
+private fun String.readCallbackValue(start: Int): JsWebViewProtocolValue {
+    val end = decodeProtocolValueEnd(start)
+    expectProtocolMessageEnd(end)
+    return JsWebViewProtocolValue.fromEncoded(substring(start, end))
 }
 
 private fun String.decodeProtocolValueEnd(startIndex: Int): Int {
@@ -610,15 +627,15 @@ private val jsWebViewExpressionValueCodecTags =
         ExpressionValueTag.UINT8_ARRAY,
     )
 
-internal val jsWebViewRuntimeScript: String = createJsWebViewRuntimeScript()
-
 internal val jsWebViewDisposeRuntimeScript: String =
     "$JS_WEB_VIEW_BRIDGE && $JS_WEB_VIEW_BRIDGE.dispose();"
 
-internal fun createJsWebViewRuntimeScript(sessionId: Int? = null): String =
+// Protocol encoding may first be used on Main. Build the installer only when its script is requested.
+internal val jsWebViewRuntimeInstaller by lazy(::buildJsWebViewRuntimeInstaller)
+
+private fun buildJsWebViewRuntimeInstaller(): String =
     """
-    (function () {
-        const sessionId = ${sessionId ?: "null"};
+    (function (sessionId) {
         if ($JS_WEB_VIEW_BRIDGE && $JS_WEB_VIEW_BRIDGE.sessionId === sessionId) return;
 
         const coreCodec = ($expressionValueCoreCodecFactorySource)({
@@ -1013,7 +1030,10 @@ internal fun createJsWebViewRuntimeScript(sessionId: Int? = null): String =
         Object.defineProperty(globalThis, globalThis.Symbol.for('app.zenmoney.jsbridge'), {
             value: bridge, configurable: true, writable: false, enumerable: false,
         });
-    })();
+        if (sessionId !== null) post('[${JsWebViewProtocolCode.CALLBACK_RUNTIME_READY.toJson()},' + sessionId + ']');
+    })
     """.trimIndent()
+
+internal fun createJsWebViewRuntimeScript(sessionId: Int): String = "$jsWebViewRuntimeInstaller($sessionId); true;"
 
 private fun <T> List<T>.toJsonArray(item: (T) -> String): String = joinToString(separator = ",", prefix = "[", postfix = "]") { item(it) }
