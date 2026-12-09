@@ -1,6 +1,7 @@
 package app.zenmoney.jsbridge
 
-import app.zenmoney.jsbridge.webview.JsWebView
+import app.zenmoney.jsbridge.webview.TestJsWebView
+import app.zenmoney.jsbridge.webview.testJsWebViewContext
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -17,7 +18,7 @@ class JsContextCloseCauseJvmTest {
         val executor = Executors.newFixedThreadPool(2)
         try {
             repeat(100) {
-                JsWebViewContext(UninitializedWebView()).use { context ->
+                testJsWebViewContext { UninitializedWebView() }.use { context ->
                     val failure = IllegalStateException("Context failed")
                     val start = CountDownLatch(1)
                     val calls = AtomicInteger()
@@ -54,11 +55,7 @@ class JsContextCloseCauseJvmTest {
         }
     }
 
-    private class UninitializedWebView : JsWebView {
-        override var onMessage: (String) -> Unit = {}
-
+    private class UninitializedWebView : TestJsWebView() {
         override fun evaluateJavaScript(script: String) = error("Unexpected WebView initialization")
-
-        override fun close() = Unit
     }
 }

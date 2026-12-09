@@ -1,17 +1,18 @@
 package app.zenmoney.jsbridge.webview
 
+import android.annotation.TargetApi
 import android.content.Context
-import android.os.Handler
+import android.os.Build
 import android.os.Looper
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import app.zenmoney.jsbridge.AndroidMainThread
+import app.zenmoney.jsbridge.JsWebViewBinding
 import app.zenmoney.jsbridge.JsWebViewContextDetachedException
 import app.zenmoney.jsbridge.jsPromiseRejectionTrackingScript
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.completeWith
 import kotlinx.coroutines.withTimeoutOrNull
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
@@ -20,43 +21,47 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 private var defaultAndroidContext: Context? = null
-private val pendingWebViewCleanups = JsWebViewDeferredCleanup<WebView>()
 
 internal fun setDefaultWebViewContext(context: Context) {
     defaultAndroidContext = context.applicationContext
 }
 
-internal actual fun createJsWebView(contextId: Int): JsWebView =
-    createJsWebView(
-        checkNotNull(defaultAndroidContext) {
-            "Call JsWebViewContext.setDefaultAndroidContext(context) before using JsWebViewContext() on Android"
+internal actual fun createJsWebView(creation: JsWebViewCreation): JsWebView =
+    creation.attachOnWebViewThread(
+        acquireWebView = {
+            val context =
+                checkNotNull(defaultAndroidContext) {
+                    "Call JsWebViewContext.setDefaultAndroidContext(context) before using JsWebViewContext() on Android"
+                }
+            JsWebViewBinding(WebView(context))
         },
-        contextId,
+        releaseWebView = ::destroyOwnedWebView,
+        createAdapter = ::attachOwnedWebView,
     )
 
-internal fun createJsWebView(
-    context: Context,
+internal fun attachOwnedWebView(
+    binding: JsWebViewBinding<WebView>,
     contextId: Int,
-): JsWebView = AndroidJsWebView(createWebView(context), contextId)
+    releaseWebView: (JsWebViewBinding<WebView>) -> Unit,
+): JsWebView {
+    if (Build.VERSION.SDK_INT >= 26) binding.installRendererClient()
+    return AndroidJsWebView(binding, contextId, releaseWebView)
+}
 
-internal fun createJsWebView(
-    webView: WebView,
-    contextId: Int,
-    disposeWebView: (WebView) -> Unit,
-): JsWebView = AndroidJsWebView(webView, contextId, disposeWebView)
+internal fun destroyOwnedWebView(binding: JsWebViewBinding<WebView>) {
+    if (!binding.rendererTermination.isTerminated) binding.webView.destroy()
+}
 
-private fun createWebView(context: Context): WebView {
-    if (Looper.myLooper() == Looper.getMainLooper()) {
-        return WebView(context)
-    }
+internal actual fun runOnWebViewThreadBlocking(block: () -> JsWebView): JsWebView {
+    if (Looper.myLooper() == Looper.getMainLooper()) return block()
     val latch = CountDownLatch(1)
-    var result: Result<WebView>? = null
-    Handler(Looper.getMainLooper()).post {
-        result = runCatching { WebView(context) }
+    var result: Result<JsWebView>? = null
+    AndroidMainThread.dispatch {
+        result = runCatching(block)
         latch.countDown()
     }
     check(latch.await(10, TimeUnit.SECONDS)) { "Timed out creating Android WebView" }
-    return result!!.getOrThrow()
+    return checkNotNull(result).getOrThrow()
 }
 
 internal actual class JsWebViewRequestSignal {
@@ -80,18 +85,13 @@ internal actual class JsWebViewRequestSignal {
     }
 }
 
-private class AndroidJsWebView(
-    private val webView: WebView,
+internal class AndroidJsWebView(
+    binding: JsWebViewBinding<WebView>,
     contextId: Int,
-    private val disposeWebView: (WebView) -> Unit = WebView::destroy,
-) : JsWebView {
+    releaseWebView: (JsWebViewBinding<WebView>) -> Unit,
+) : AbstractJsWebView<WebView>(contextId, binding, releaseWebView) {
     private val session = AndroidBridgeSession(contextId)
-    private lateinit var nativeBridge: NativeBridge
-
-    @Volatile
-    private var isClosed = false
-
-    private val closeCompletion = CompletableDeferred<Unit>()
+    private val nativeBridge: NativeBridge
 
     override var onMessage: (String) -> Unit
         get() = session.onMessage
@@ -100,62 +100,29 @@ private class AndroidJsWebView(
         }
 
     init {
-        runOnMainThreadBlocking {
-            pendingWebViewCleanups.finish(webView)
-            nativeBridge = getOrCreateNativeBridge(webView)
-            check(nativeBridge.session == null) { "Close the previous JsWebViewContext before reusing its WebView" }
-            webView.evaluateJavascript(jsPromiseRejectionTrackingScript, null)
-            nativeBridge.session = session
-        }
+        nativeBridge = getOrCreateNativeBridge(webView)
+        check(nativeBridge.session == null) { "Close the previous JsWebViewContext before reusing its WebView" }
+        webView.evaluateJavascript(jsPromiseRejectionTrackingScript, null)
+        nativeBridge.session = session
     }
 
-    override fun close() {
-        val completion = disposeAndClose()
-        if (completion.isCompleted) completion.getCompleted()
+    override fun closeOnWebViewThread() {
+        if (nativeBridge.session === session) nativeBridge.session = null
     }
 
-    override fun disposeAndClose(): Deferred<Unit> {
-        if (isClosed) return closeCompletion
-        isClosed = true
-        session.onMessage = {}
-        val cleanup =
-            pendingWebViewCleanups.enqueue(webView) {
-                closeCompletion.completeWith(
-                    runCatching {
-                        try {
-                            if (nativeBridge.session === session) {
-                                webView.evaluateJavascript(
-                                    "if ($JS_WEB_VIEW_BRIDGE && $JS_WEB_VIEW_BRIDGE.sessionId === ${session.id}) { $jsWebViewDisposeRuntimeScript }",
-                                    null,
-                                )
-                            }
-                        } finally {
-                            closeOnMainThread()
-                        }
-                    },
-                )
-            }
-        // Any cross-thread wait can deadlock if Main is waiting for this caller.
-        AndroidMainThread.dispatch { cleanup() }
-        return closeCompletion
-    }
+    override val isCurrentSession: Boolean
+        get() = nativeBridge.session === session
 
-    private fun closeOnMainThread() {
-        isClosed = true
-        session.onMessage = {}
-        if (nativeBridge.session === session) {
-            nativeBridge.session = null
-            // The interface must survive when disposeWebView keeps the WebView alive.
-            disposeWebView(webView)
-        }
-    }
+    override fun runOnWebViewThread(block: () -> Unit) = AndroidMainThread.dispatch(block)
 
-    override fun initializeRuntime() = initializeRuntime({})
+    override fun disposeRuntimeOnWebViewThread(script: String) {
+        webView.evaluateJavascript(script, null)
+    }
 
     override fun initializeRuntime(onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit) {
         onEvaluationEvent(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
         AndroidMainThread.dispatch {
-            if (isClosed || nativeBridge.session !== session) {
+            if (!isSessionActive) {
                 onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED)
                 return@dispatch
             }
@@ -181,18 +148,13 @@ private class AndroidJsWebView(
 
     override fun evaluateJavaScript(
         script: String,
-        onFailure: (Throwable) -> Unit,
-    ) = evaluateJavaScript(script, {}, onFailure)
-
-    override fun evaluateJavaScript(
-        script: String,
         onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
         onFailure: (Throwable) -> Unit,
     ) {
         onEvaluationEvent(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
         AndroidMainThread.dispatch {
-            if (isClosed || nativeBridge.session !== session) {
-                onFailure(IllegalStateException("JsWebView is closed"))
+            if (!isSessionActive) {
+                onFailure(rendererTermination.terminationCause ?: IllegalStateException("JsWebView is closed"))
                 return@dispatch
             }
             // Preserve Script scope and report a missing session even when no bridge reply can arrive.
@@ -219,22 +181,26 @@ private class AndroidJsWebView(
 
     private fun evaluateInSession(script: String) {
         AndroidMainThread.dispatch {
-            if (!isClosed && nativeBridge.session === session) {
+            if (isSessionActive) {
                 webView.evaluateJavascript(script, null)
             }
         }
     }
 }
 
-private fun runOnMainThreadBlocking(block: () -> Unit) {
-    val latch = CountDownLatch(1)
-    var result: Result<Unit>? = null
-    AndroidMainThread.dispatch {
-        result = runCatching { block() }
-        latch.countDown()
-    }
-    check(latch.await(10, TimeUnit.SECONDS)) { "Timed out running WebView initialization on main thread" }
-    result!!.getOrThrow()
+@TargetApi(26)
+private fun JsWebViewBinding<WebView>.installRendererClient() {
+    webView.webViewClient =
+        object : WebViewClient() {
+            override fun onRenderProcessGone(
+                view: WebView,
+                detail: RenderProcessGoneDetail,
+            ): Boolean {
+                val failure = IllegalStateException("Android WebView renderer terminated (didCrash=${detail.didCrash()})")
+                if (rendererTermination.notifyTerminated(failure)) view.destroy()
+                return true
+            }
+        }
 }
 
 // WebView retains its JavascriptInterface. Both registry references are weak so an active

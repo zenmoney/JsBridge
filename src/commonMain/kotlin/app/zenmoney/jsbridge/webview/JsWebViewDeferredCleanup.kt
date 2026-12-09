@@ -3,35 +3,23 @@ package app.zenmoney.jsbridge.webview
 import co.touchlab.stately.concurrency.Lock
 import co.touchlab.stately.concurrency.withLock
 
-/** Allows a replacement adapter to finish pending cleanup before reusing the same native WebView. */
-internal class JsWebViewDeferredCleanup<T : Any> {
-    private class Cleanup(
-        val action: () -> Unit,
-    )
-
+/** Releases queued by close() and claimed exactly once on the native WebView thread. */
+internal object JsWebViewDeferredCleanup {
     private val lock = Lock()
-    private val pending = mutableMapOf<T, Cleanup>()
+    private val pending = linkedSetOf<() -> Unit>()
 
-    fun enqueue(
-        webView: T,
-        action: () -> Unit,
-    ): () -> Unit {
-        val cleanup = Cleanup(action)
-        lock.withLock {
-            check(webView !in pending) { "WebView cleanup is already pending" }
-            pending[webView] = cleanup
-        }
+    fun enqueue(action: () -> Unit): () -> Unit {
+        lock.withLock { pending.add(action) }
         return {
-            val claimed =
-                lock.withLock {
-                    if (pending[webView] === cleanup) pending.remove(webView) else null
-                }
-            claimed?.action?.invoke()
+            if (lock.withLock { pending.remove(action) }) action()
         }
     }
 
-    /** Must run on the native WebView thread, as must the action returned by [enqueue]. */
-    fun finish(webView: T) {
-        lock.withLock { pending.remove(webView) }?.action?.invoke()
+    fun finishPending() {
+        // The owner chooses the next binding inside acquireWebView, so finish releases before calling it.
+        while (true) {
+            val action = lock.withLock { pending.firstOrNull()?.also { pending.remove(it) } } ?: return
+            action()
+        }
     }
 }

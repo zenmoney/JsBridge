@@ -75,9 +75,9 @@ expect sealed class JsContext(
     /**
      * Registers a callback invoked once when this context starts closing, before scope and runtime cleanup.
      * [handler] receives null for ordinary closing, or the original failure that forced this context to close.
-     * The first close fixes the cause; subsequent closing calls do not replace it. A WebView timeout's
-     * diagnostics are populated before notification. Handler and cleanup failures are not the close cause;
-     * they are reported by [closeAsync]'s completion instead.
+     * An explicit close preserves a WebView renderer failure reported before closing starts. Once closing starts,
+     * its cause is final. WebView timeout diagnostics are populated before notification. The job returned by
+     * [closeAsync] reports handler and cleanup failures.
      *
      * Registration and disposal are thread-safe. If closing has already started, [handler] is invoked immediately
      * on the registering thread with the saved cause. Otherwise, it runs on the thread starting closure. Handlers
@@ -392,7 +392,7 @@ internal class JsContextCore(
     private val closeHandlersLock = Lock()
     private val closeHandlers = linkedSetOf<CloseHandler>()
 
-    // Published with the first transition to closing under closeHandlersLock, and retained for late subscribers.
+    // Guarded by closeHandlersLock until closing starts, then immutable for late subscribers.
     private var closeCause: Throwable? = null
     private val closeHandlerFailure = AtomicReference<Throwable?>(null)
     private val closeJob = Job()
@@ -414,6 +414,10 @@ internal class JsContextCore(
 
     val isClosed: Boolean
         get() = state.load() != STATE_ACTIVE
+
+    fun checkOpen() {
+        if (isClosed) throw closeCause ?: IllegalStateException("JsContext is already closed")
+    }
 
     val scope: JsScope
         get() {
@@ -448,6 +452,12 @@ internal class JsContextCore(
         context.close()
     }
 
+    fun recordCloseCause(cause: Throwable) {
+        closeHandlersLock.withLock {
+            if (state.load() == STATE_ACTIVE && closeCause == null) closeCause = cause
+        }
+    }
+
     fun closeAsync(): Job {
         if (beginClose()) {
             val closeContext = {
@@ -460,7 +470,7 @@ internal class JsContextCore(
                 closeContext()
             } else {
                 try {
-                    attachedEventLoop.dispatch(closeContext)
+                    attachedEventLoop.dispatch(block = closeContext)
                 } catch (_: Throwable) {
                     closeContext()
                 }
@@ -728,14 +738,20 @@ internal class JsContextCore(
         return waiter
     }
 
-    private fun beginClose(cause: Throwable? = null): Boolean {
+    private fun beginClose(requestedCause: Throwable? = null): Boolean {
         val handlers =
             withCloseHandlers {
                 if (state.load() != STATE_ACTIVE) return false
-                closeCause = cause
+                if (closeCause == null) closeCause = requestedCause
                 state.store(STATE_NOTIFYING_CLOSE)
                 it.toList().also { closeHandlers -> it.clear() }
             }
+        val cause = closeCause
+        if (cause != null) {
+            closeJob.invokeOnCompletion { failure ->
+                if (failure != null && failure !== cause) cause.addSuppressed(failure)
+            }
+        }
         var failure: Throwable? = null
         handlers.forEach { closeHandler ->
             try {

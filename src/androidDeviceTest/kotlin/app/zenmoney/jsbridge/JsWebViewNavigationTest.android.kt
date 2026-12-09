@@ -22,8 +22,9 @@ class JsWebViewNavigationTest {
         runBlocking {
             for (missingBridge in listOf(false, true)) {
                 val webView = createWebView()
+                val binding = JsWebViewBinding(webView)
                 try {
-                    JsWebViewContext(webView, disposeWebView = {}).use { context ->
+                    JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { context ->
                         context.evaluateScript("42").close()
                         val ready = CompletableDeferred<Unit>()
                         val script =
@@ -50,9 +51,10 @@ class JsWebViewNavigationTest {
     fun deletingStringBridgeGlobalsPreservesEvaluationAndCallbacks() =
         runBlocking {
             val webView = createWebView()
+            val binding = JsWebViewBinding(webView)
             val eventLoop = JsEventLoop(coroutineContext)
             try {
-                JsWebViewContext(webView, disposeWebView = {}).use { context ->
+                JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { context ->
                     eventLoop.attachTo(context)
                     jsScoped(context) {
                         context.globalThis["echo"] = JsFunction { it[0] }
@@ -73,13 +75,14 @@ class JsWebViewNavigationTest {
     fun executesOnPageWithStrictCsp() =
         runBlocking {
             val webView = createWebView()
+            val binding = JsWebViewBinding(webView)
             try {
                 // Android needs the native interface registered before loading the document.
-                JsWebViewContext(webView, disposeWebView = {}).use { first ->
+                JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { first ->
                     first.evaluateScript("0").close()
                     loadPage(webView, 0, "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\"><body>CSP test</body>")
                 }
-                JsWebViewContext(webView, disposeWebView = {}).use { context ->
+                JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { context ->
                     assertWebViewWorksWithStrictCsp(context)
                     assertWebViewAsyncWorksWithStrictCsp(context)
                 }
@@ -93,11 +96,12 @@ class JsWebViewNavigationTest {
         runBlocking {
             lateinit var webView: CountingWebView
             onMain { webView = CountingWebView(ApplicationProvider.getApplicationContext<Context>()) }
+            val binding = JsWebViewBinding(webView)
             val eventLoop = JsEventLoop(coroutineContext)
             var calls = 0
             try {
                 repeat(5) { generation ->
-                    val context = JsWebViewContext(webView, disposeWebView = {})
+                    val context = JsWebViewContext(acquireWebView = { binding }, releaseWebView = {})
                     try {
                         eventLoop.attachTo(context)
                         jsScoped(context) {
@@ -136,15 +140,16 @@ class JsWebViewNavigationTest {
     @Test
     fun initializesWebViewOnlyOnFirstUse() {
         val webView = createWebView()
+        val binding = JsWebViewBinding(webView)
         var disposed = false
         try {
-            JsWebViewContext(webView, disposeWebView = { disposed = true }).use {
+            JsWebViewContext(acquireWebView = { binding }, releaseWebView = { disposed = true }).use {
                 onMain { assertFalse(webView.settings.javaScriptEnabled) }
             }
             assertFalse(disposed)
             onMain { assertFalse(webView.settings.javaScriptEnabled) }
 
-            JsWebViewContext(webView, disposeWebView = {}).use { context ->
+            JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { context ->
                 onMain { assertFalse(webView.settings.javaScriptEnabled) }
                 assertEquals(context.id, context.evaluateScript("$JS_WEB_VIEW_BRIDGE.sessionId").use { it.int })
                 onMain { assertTrue(webView.settings.javaScriptEnabled) }
@@ -158,14 +163,15 @@ class JsWebViewNavigationTest {
     fun reconnectsAfterRepeatedNavigation() =
         runBlocking {
             val webView = createWebView()
-            var context = JsWebViewContext(webView, disposeWebView = {})
+            val binding = JsWebViewBinding(webView)
+            var context = JsWebViewContext(acquireWebView = { binding }, releaseWebView = {})
             val eventLoop = JsEventLoop(coroutineContext)
             try {
                 assertEquals(3, context.evaluateScript("1 + 2").use { it.int })
                 repeat(3) { page ->
                     loadPage(webView, page)
                     context.closeAsync().join()
-                    context = JsWebViewContext(webView, disposeWebView = {})
+                    context = JsWebViewContext(acquireWebView = { binding }, releaseWebView = {})
                     eventLoop.attachTo(context)
                     assertEquals(page, context.evaluateScript("document.body.textContent * 1").use { it.int })
                     context.globalThis["nativeAnswer"] = JsFunction(context) { JsNumber(context, 42) }
@@ -186,11 +192,12 @@ class JsWebViewNavigationTest {
     @Test
     fun ignoresPreviousSessionResponseWithReusedRequestId() {
         val webView = createWebView()
+        val binding = JsWebViewBinding(webView)
         try {
-            JsWebViewContext(webView, disposeWebView = {}).use { context ->
+            JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { context ->
                 context.evaluateScript("globalThis.previousBridge = $JS_WEB_VIEW_BRIDGE; 1").close()
             }
-            JsWebViewContext(webView, disposeWebView = {}).use { context ->
+            JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { context ->
                 // Both contexts start at request 1. Deliver the old response before the real one.
                 assertEquals(
                     42,
@@ -206,11 +213,12 @@ class JsWebViewNavigationTest {
     fun ignoresPreviousSessionCallbackWithReusedCallbackId() =
         runBlocking {
             val webView = createWebView()
+            val binding = JsWebViewBinding(webView)
             val eventLoop = JsEventLoop(coroutineContext)
             var oldCalls = 0
             var newCalls = 0
             try {
-                JsWebViewContext(webView, disposeWebView = {}).use { context ->
+                JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { context ->
                     eventLoop.attachTo(context)
                     context.globalThis["previousCallback"] =
                         JsFunction(context) {
@@ -218,7 +226,7 @@ class JsWebViewNavigationTest {
                             context.UNDEFINED
                         }
                 }
-                JsWebViewContext(webView, disposeWebView = {}).use { context ->
+                JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { context ->
                     eventLoop.attachTo(context)
                     context.globalThis["currentCallback"] =
                         JsFunction(context) {
@@ -253,10 +261,11 @@ class JsWebViewNavigationTest {
     @Test
     fun rejectingConcurrentContextDoesNotDetachActiveSession() {
         val webView = createWebView()
+        val binding = JsWebViewBinding(webView)
         try {
-            JsWebViewContext(webView, disposeWebView = {}).use { active ->
+            JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { active ->
                 assertEquals(1, active.evaluateScript("1").use { it.int })
-                JsWebViewContext(webView, disposeWebView = {}).use { other ->
+                JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { other ->
                     assertFailsWith<IllegalStateException> { other.evaluateScript("2") }
                 }
                 assertEquals(3, active.evaluateScript("3").use { it.int })
@@ -270,15 +279,16 @@ class JsWebViewNavigationTest {
     fun closesEachSessionOnceAndAllowsFinalDisposal() =
         runBlocking {
             val webView = createWebView()
+            val binding = JsWebViewBinding(webView)
             var disposals = 0
-            val keepWebView: (WebView) -> Unit = { disposals++ }
-            val first = JsWebViewContext(webView, disposeWebView = keepWebView)
+            val keepWebView: (JsWebViewBinding<WebView>) -> Unit = { disposals++ }
+            val first = JsWebViewContext(acquireWebView = { binding }, releaseWebView = keepWebView)
             try {
                 first.evaluateScript("1").close()
                 first.close()
                 withTimeout(5_000) { first.closeAsync().join() }
                 assertEquals(1, disposals)
-                val second = JsWebViewContext(webView, disposeWebView = keepWebView)
+                val second = JsWebViewContext(acquireWebView = { binding }, releaseWebView = keepWebView)
                 second.use {
                     second.evaluateScript("2").close()
                     first.close()

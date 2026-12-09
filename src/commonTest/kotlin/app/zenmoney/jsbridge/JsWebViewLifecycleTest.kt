@@ -2,8 +2,11 @@ package app.zenmoney.jsbridge
 
 import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_ANDROID_INTERFACE
 import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_BRIDGE
-import app.zenmoney.jsbridge.webview.JsWebView
+import app.zenmoney.jsbridge.webview.TestJsWebView
+import app.zenmoney.jsbridge.webview.jsWebViewDisposeRuntimeScript
 import app.zenmoney.jsbridge.webview.jsWebViewRuntimeScript
+import app.zenmoney.jsbridge.webview.testJsWebViewContext
+import app.zenmoney.jsbridge.webview.withEngineBackedWebView
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -14,7 +17,7 @@ class JsWebViewLifecycleTest {
     @Test
     fun accessorsReleaseTemporaryWrappers() =
         withEngineBackedWebView { _, webView ->
-            JsWebViewContext(webView).use { context ->
+            testJsWebViewContext { webView }.use { context ->
                 jsScoped(context) {
                     val array = eval("[1, 2, 3]") as JsArray
                     val bytes = eval("new Uint8Array(4)") as JsUint8Array
@@ -49,7 +52,7 @@ class JsWebViewLifecycleTest {
                     """.trimIndent(),
                 )
             }
-            val context = JsWebViewContext(webView)
+            val context = testJsWebViewContext { webView }
             context.evaluateScript("new Uint8Array(1024 * 1024)").close()
             backing.evaluateScript("globalThis.__oldBridge = $JS_WEB_VIEW_BRIDGE").close()
             context.close()
@@ -57,7 +60,7 @@ class JsWebViewLifecycleTest {
                 assertTrue(eval("__maps.length > 0 && __maps.every(map => map.size === 0)").boolean)
                 assertEquals("undefined", eval("typeof $JS_WEB_VIEW_BRIDGE").string)
             }
-            JsWebViewContext(webView).use { replacement ->
+            testJsWebViewContext { webView }.use { replacement ->
                 assertEquals(42, replacement.evaluateScript("6 * 7").use { it.int })
                 backing.evaluateScript("__oldBridge.dispose(); __oldBridge.dispatch(['w', 'throw 1'], 999)").close()
                 assertEquals(43, replacement.evaluateScript("43").use { it.int })
@@ -117,24 +120,21 @@ class JsWebViewLifecycleTest {
     fun disposalFailureStillClosesWebView() {
         var closed = false
         val webView =
-            object : JsWebView {
+            object : TestJsWebView() {
                 override var onMessage: (String) -> Unit = {}
 
                 override fun evaluateJavaScript(script: String) {
+                    if (script == jsWebViewDisposeRuntimeScript) error("Cannot submit disposal")
                     Regex(""",(\d+)\);$""").find(script)?.let {
                         onMessage("""["r",${it.groupValues[1]},42]""")
                     }
-                }
-
-                override fun disposeRuntime() {
-                    error("Cannot submit disposal")
                 }
 
                 override fun close() {
                     closed = true
                 }
             }
-        val context = JsWebViewContext(webView)
+        val context = testJsWebViewContext { webView }
         context.evaluateScript("42").close()
         assertFailsWith<IllegalStateException> { context.close() }
         assertTrue(closed)
@@ -142,29 +142,4 @@ class JsWebViewLifecycleTest {
     }
 
     private fun ownedCount(context: JsContext): Int = context.createNumber(0).use { it.core.indexInScope }
-
-    private inline fun withEngineBackedWebView(block: (JsEngineContext, JsWebView) -> Unit) {
-        JsEngineContext().use { backing ->
-            val webView =
-                object : JsWebView {
-                    override var onMessage: (String) -> Unit = {}
-
-                    override fun evaluateJavaScript(script: String) {
-                        backing.evaluateScript(script).close()
-                    }
-
-                    override fun close() {}
-                }
-            jsScoped(backing) {
-                eval("globalThis.window = globalThis; globalThis.$JS_WEB_VIEW_ANDROID_INTERFACE = {}")
-                val native = eval(JS_WEB_VIEW_ANDROID_INTERFACE) as JsObject
-                native["postMessage"] =
-                    JsFunction { args ->
-                        webView.onMessage(args[0].string)
-                        JsUndefined()
-                    }
-            }
-            block(backing, webView)
-        }
-    }
 }

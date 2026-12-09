@@ -1,27 +1,150 @@
 package app.zenmoney.jsbridge
 
 import android.content.Context
+import android.os.Looper
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.ValueCallback
 import android.webkit.WebView
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_BRIDGE
+import app.zenmoney.jsbridge.webview.JsWebViewCreation
+import app.zenmoney.jsbridge.webview.attachOwnedWebView
 import app.zenmoney.jsbridge.webview.createJsWebViewRuntimeScript
+import app.zenmoney.jsbridge.webview.destroyOwnedWebView
 import kotlinx.coroutines.Job
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class JsWebViewDisposalAndroidTest {
     @Test
+    fun releasesAnAlreadyTerminatedBindingOnMainWithoutInstallingTheBridge() {
+        val failure = IllegalStateException("Renderer terminated")
+        lateinit var binding: JsWebViewBinding<WebView>
+        var releases = 0
+        val context =
+            JsWebViewContext(
+                acquireWebView = {
+                    assertSame(Looper.getMainLooper(), Looper.myLooper())
+                    binding = JsWebViewBinding(WebView(ApplicationProvider.getApplicationContext<Context>()))
+                    binding.rendererTermination.notifyTerminated(failure)
+                    binding
+                },
+                releaseWebView = {
+                    assertSame(Looper.getMainLooper(), Looper.myLooper())
+                    assertSame(binding, it)
+                    it.webView.destroy()
+                    releases++
+                },
+            )
+        context.use { assertSame(failure, assertFailsWith<IllegalStateException> { it.evaluateScript("42") }) }
+        assertEquals(1, releases)
+    }
+
+    @Test
+    fun interruptedCreationTracksLateDisposalAndItsFailure() = assertInterruptedCreationCleanup(failAttachment = false)
+
+    @Test
+    fun interruptedCreationReportsReleaseFailureAfterAttachmentFails() = assertInterruptedCreationCleanup(failAttachment = true)
+
+    private fun assertInterruptedCreationCleanup(failAttachment: Boolean) {
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        lateinit var view: WebView
+        onMain {
+            view =
+                object : WebView(ApplicationProvider.getApplicationContext<Context>()) {
+                    override fun evaluateJavascript(
+                        script: String,
+                        resultCallback: ValueCallback<String>?,
+                    ) {
+                        entered.countDown()
+                        check(resume.await(10, TimeUnit.SECONDS))
+                        if (failAttachment) error("Attachment failed")
+                        super.evaluateJavascript(script, resultCallback)
+                    }
+                }
+        }
+        val disposalFailure = IllegalStateException("Native disposal failed")
+        val context = JsWebViewContext(acquireWebView = { JsWebViewBinding(view) }, releaseWebView = { throw disposalFailure })
+        var requestFailure: Throwable? = null
+        val caller = Thread { requestFailure = runCatching { context.evaluateScript("42").close() }.exceptionOrNull() }
+        try {
+            caller.start()
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            caller.interrupt()
+            caller.join(2_000)
+            assertFalse(caller.isAlive)
+            assertIs<InterruptedException>(requestFailure)
+            val close = context.closeAsync()
+            assertFalse(close.isCompleted)
+            val completed = CountDownLatch(1)
+            var reported: Throwable? = null
+            close.invokeOnCompletion {
+                reported = it
+                completed.countDown()
+            }
+            resume.countDown()
+            assertTrue(completed.await(5, TimeUnit.SECONDS))
+            assertSame(disposalFailure, reported)
+            assertSame(disposalFailure, requestFailure?.suppressedExceptions?.single())
+        } finally {
+            resume.countDown()
+            context.closeAsync()
+            onMain { view.destroy() }
+        }
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 26)
+    @Suppress("DEPRECATION")
+    fun ownedViewHandlesRendererLossBeforeItsFirstEvaluationReturns() {
+        onMain {
+            val detail =
+                object : RenderProcessGoneDetail() {
+                    override fun didCrash() = false
+
+                    override fun rendererPriorityAtExit() = WebView.RENDERER_PRIORITY_WAIVED
+                }
+            var handled = false
+            var destructions = 0
+            val view =
+                object : WebView(ApplicationProvider.getApplicationContext<Context>()) {
+                    override fun evaluateJavascript(
+                        script: String,
+                        resultCallback: ValueCallback<String>?,
+                    ) {
+                        handled = webViewClient.onRenderProcessGone(this, detail)
+                    }
+
+                    override fun destroy() {
+                        destructions++
+                        super.destroy()
+                    }
+                }
+            JsWebViewCreation(1).attachOnWebViewThread({ JsWebViewBinding(view) }, ::destroyOwnedWebView, ::attachOwnedWebView).use {
+                assertTrue(handled)
+                assertIs<IllegalStateException>(it.rendererTermination.terminationCause)
+            }
+            assertEquals(1, destructions)
+        }
+    }
+
+    @Test
     fun timeoutReturnsWhileMainIsBlockedAndReplacementCanReuseWebView() {
         lateinit var webView: WebView
         onMain { webView = WebView(ApplicationProvider.getApplicationContext<Context>()) }
+        val binding = JsWebViewBinding(webView)
         var disposals = 0
-        val context = JsWebViewContext(webView, disposeWebView = { disposals++ })
+        val context = JsWebViewContext(acquireWebView = { binding }, releaseWebView = { disposals++ })
         val completed = CountDownLatch(1)
         var failure: Throwable? = null
         var returnedWithoutMain = false
@@ -45,7 +168,13 @@ class JsWebViewDisposalAndroidTest {
                     val cleanup = context.closeAsync()
                     assertFalse(cleanup.isCompleted)
                     // Reuse before Main processes the old adapter's queued cleanup.
-                    JsWebViewContext(webView, disposeWebView = {}).use { replacement ->
+                    JsWebViewContext(
+                        acquireWebView = {
+                            assertEquals(1, disposals)
+                            binding
+                        },
+                        releaseWebView = {},
+                    ).use { replacement ->
                         assertEquals("undefined", replacement.evaluateScript("typeof __timedOutRequestRan").use { it.string })
                         assertEquals(1, disposals)
                         assertTrue(cleanup.isCompleted)
@@ -77,8 +206,9 @@ class JsWebViewDisposalAndroidTest {
     fun closeOnMainCompletesNativeCleanupBeforeReturning() {
         lateinit var webView: WebView
         onMain { webView = WebView(ApplicationProvider.getApplicationContext<Context>()) }
+        val binding = JsWebViewBinding(webView)
         var disposed = false
-        val context = JsWebViewContext(webView, disposeWebView = { disposed = true })
+        val context = JsWebViewContext(acquireWebView = { binding }, releaseWebView = { disposed = true })
         try {
             context.evaluateScript("42").close()
             onMain {
@@ -98,9 +228,10 @@ class JsWebViewDisposalAndroidTest {
     ) {
         lateinit var webView: WebView
         onMain { webView = WebView(ApplicationProvider.getApplicationContext<Context>()) }
+        val binding = JsWebViewBinding(webView)
         var disposed = false
         val context =
-            JsWebViewContext(webView, disposeWebView = {
+            JsWebViewContext(acquireWebView = { binding }, releaseWebView = {
                 disposed = true
                 failure?.let { throw it }
             })
@@ -152,7 +283,8 @@ class JsWebViewDisposalAndroidTest {
             webView = WebView(ApplicationProvider.getApplicationContext<Context>())
             webView.settings.javaScriptEnabled = true
         }
-        val context = JsWebViewContext(webView, disposeWebView = {})
+        val binding = JsWebViewBinding(webView)
+        val context = JsWebViewContext(acquireWebView = { binding }, releaseWebView = {})
         try {
             // Let the adapter install its JavascriptInterface before the first document execution.
             // This scalar result leaves no retained handles when replacing the runtime below.
@@ -186,7 +318,7 @@ class JsWebViewDisposalAndroidTest {
             )
             assertEquals("42", evaluate(webView, "6 * 7"))
 
-            JsWebViewContext(webView, disposeWebView = {}).use { replacement ->
+            JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { replacement ->
                 assertEquals(replacement.id, replacement.evaluateScript("$JS_WEB_VIEW_BRIDGE.sessionId").use { it.int })
                 context.close()
                 assertEquals(

@@ -13,7 +13,7 @@ import kotlinx.coroutines.runBlocking as coroutineRunBlocking
  *
  * Unlike [kotlinx.coroutines.runBlocking], this helper can be called from a main-thread callback
  * even if [block] accesses a [JsWebViewContext] from a background dispatcher.
- * A [JsWebViewContext] must already be initialized, as it is when the call originates from its callback.
+ * Library-owned WebViews can also be created and initialized during the callback.
  */
 fun <T> JsContext.Companion.runBlocking(block: suspend CoroutineScope.() -> T): T = AndroidMainThread.runBlocking(block)
 
@@ -33,7 +33,7 @@ private val jsContextMainDispatcher =
         override fun dispatch(
             context: CoroutineContext,
             block: Runnable,
-        ) = AndroidMainThread.dispatch(block)
+        ) = AndroidMainThread.enqueue(block)
     }
 
 internal object AndroidMainThread {
@@ -89,9 +89,12 @@ internal object AndroidMainThread {
     fun dispatch(block: Runnable) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             block.run()
-            return
+        } else {
+            enqueue(block)
         }
+    }
 
+    fun enqueue(block: Runnable) {
         synchronized(dispatchLock) {
             val task = MainThreadTask(block)
             pendingTasks += task

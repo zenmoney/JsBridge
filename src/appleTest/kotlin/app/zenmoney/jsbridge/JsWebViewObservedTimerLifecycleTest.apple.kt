@@ -36,7 +36,8 @@ class JsWebViewObservedTimerLifecycleTest {
             onMainThread {
                 webView = WKWebView(CGRectMake(0.0, 0.0, 0.0, 0.0), WKWebViewConfiguration())
             }
-            val context = JsWebViewContext(webView, disposeWebView = {})
+            val binding = JsWebViewBinding(webView)
+            val context = JsWebViewContext(acquireWebView = { binding }, releaseWebView = {})
             val eventLoop = JsEventLoop(coroutineContext)
             try {
                 context
@@ -84,7 +85,7 @@ class JsWebViewObservedTimerLifecycleTest {
                 )
                 running.awaitBrowserResult()
 
-                JsWebViewContext(webView, disposeWebView = {}).use { replacement ->
+                JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { replacement ->
                     eventLoop.attachTo(
                         replacement,
                         policies =

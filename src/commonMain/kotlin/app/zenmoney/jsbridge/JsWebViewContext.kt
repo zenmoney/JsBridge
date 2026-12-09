@@ -7,6 +7,7 @@ import androidx.collection.mutableIntObjectMapOf
 import app.zenmoney.jsbridge.serialization.JsValueWire
 import app.zenmoney.jsbridge.webview.JsWebView
 import app.zenmoney.jsbridge.webview.JsWebViewBlockingRequest
+import app.zenmoney.jsbridge.webview.JsWebViewCreation
 import app.zenmoney.jsbridge.webview.JsWebViewEvaluationDiagnostics
 import app.zenmoney.jsbridge.webview.JsWebViewEvaluationEvent
 import app.zenmoney.jsbridge.webview.JsWebViewMessage
@@ -21,6 +22,7 @@ import co.touchlab.stately.concurrency.withLock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.launch
+import kotlin.concurrent.Volatile
 import kotlin.time.TimeSource
 
 private class JsWebViewThrownError(
@@ -45,42 +47,37 @@ private typealias JsWebViewPendingRequests = MutableIntObjectMap<JsWebViewPendin
  *
  * [close] immediately invalidates the context and prevents queued dispatches from starting new native evaluations.
  * Native cleanup runs immediately on the main thread; from other threads it is dispatched without waiting, since
- * the main thread may be waiting for the caller. Reusing a caller-owned WebView finishes pending cleanup before
- * installing the replacement adapter.
+ * the main thread may be waiting for the caller. Pending releases run on the main thread before the next
+ * context acquires its WebView binding.
  *
  * The job returned by [closeAsync] completes after context cleanup and the native WebView disposal callback have
  * finished, including cleanup deferred by a previous [close]. Runtime disposal JavaScript is submitted before
  * native disposal; completion does not wait for a renderer acknowledgement.
  */
 class JsWebViewContext internal constructor(
+    createAdapter: (JsWebViewCreation) -> JsWebView,
     private val timeSource: TimeSource = TimeSource.Monotonic,
-    createWebView: (contextId: Int) -> JsWebView,
 ) : JsContext(Unit) {
     companion object {}
 
-    constructor() : this(createWebView = ::createJsWebView)
-
-    internal constructor(webView: JsWebView, timeSource: TimeSource = TimeSource.Monotonic) :
-        this(timeSource = timeSource, createWebView = { webView })
+    constructor() : this(createAdapter = ::createJsWebView)
 
     override val core = JsContextCore(this)
     override var getPlainValueOf: JsScope.(value: JsValue, state: JsPlainValueState) -> Any? = { value, state ->
         toBasicPlainValue(value, state)
     }
 
+    // Only the owning thread changes the depth. The renderer callback may observe it from Main.
+    @Volatile
+    private var blockingCallDepth = 0
     private var requestId = 1
     private val pendingRequestsLock = Lock()
     private val pendingRequests: JsWebViewPendingRequests = mutableIntObjectMapOf()
     private val pendingDeallocatedHandles = mutableIntListOf()
     private val pendingHandleRefCountChanges = mutableIntIntMapOf()
 
-    init {
-        invokeOnClose {
-            cancelPendingRequests(takePendingRequests())
-        }
-    }
-
-    private var createWebView: ((contextId: Int) -> JsWebView)? = createWebView
+    private var createAdapter: ((JsWebViewCreation) -> JsWebView)? = createAdapter
+    private var creatingWebView: JsWebViewCreation? = null
     private var webView: JsWebView? = null
     private val runtimeDiagnostics = JsWebViewEvaluationDiagnostics()
     private val webViewMessageHandler =
@@ -185,6 +182,13 @@ class JsWebViewContext internal constructor(
             .also { registerWebViewValue(it) }
     override val NULL: JsNull = JsWebViewNull(this).also { registerWebViewValue(it) }
     override val UNDEFINED: JsUndefined = JsWebViewUndefined(this).also { registerWebViewValue(it) }
+
+    init {
+        invokeOnClose {
+            pendingRequestsLock.withLock { creatingWebView }?.cancelIfNotStarted()
+            cancelPendingRequests(withPendingRequests { it.drainCompletions() })
+        }
+    }
 
     override fun evaluateScript(script: String): JsValue =
         executeWebViewMessageBlockingAndDecode(JsWebViewMessage.WrapScript(script), "eval", scriptChars = script.length)
@@ -391,9 +395,8 @@ class JsWebViewContext internal constructor(
      * dispatched without waiting from other threads. Use [closeAsync] to await deferred cleanup.
      */
     override fun close() {
-        createWebView = null
+        pendingRequestsLock.withLock { createAdapter = null }
         core.closeWithCompletion {
-            cancelPendingRequests(takePendingRequests())
             functionByCallbackId.clear()
             promiseExecutorByCallbackId.clear()
             functionCallbackIds.clear()
@@ -539,25 +542,29 @@ class JsWebViewContext internal constructor(
     }
 
     internal fun readWebViewUint8Array(handle: Int): ByteArray =
-        try {
-            executeWebViewMessageBlocking(
-                JsWebViewMessage.ReadUint8Array(handle),
-                "readUint8Array",
-            ).decodeUint8Array()
-        } catch (e: JsWebViewThrownError) {
-            throw createWebViewValue(e.error).use { createException(it) }
-        }
+        executeWebViewMessageBlocking(JsWebViewMessage.ReadUint8Array(handle), "readUint8Array") { it.decodeUint8Array() }
 
     internal fun executeWebViewMessageBlockingAndDecode(
         message: JsWebViewMessage,
         operation: String,
         scriptChars: Int? = null,
-    ): JsValue =
+    ): JsValue = executeWebViewMessageBlocking(message, operation, scriptChars, ::createWebViewValue)
+
+    private inline fun <T> executeWebViewMessageBlocking(
+        message: JsWebViewMessage,
+        operation: String,
+        scriptChars: Int? = null,
+        decode: (JsWebViewProtocolValue) -> T,
+    ): T {
+        blockingCallDepth++
         try {
-            createWebViewValue(executeWebViewMessageBlocking(message, operation, scriptChars))
+            return decode(awaitWebViewReply(message, operation, scriptChars))
         } catch (e: JsWebViewThrownError) {
             throw createWebViewValue(e.error).use { createException(it) }
+        } finally {
+            blockingCallDepth--
         }
+    }
 
     internal fun decodeExpressionValue(
         decoder: JsFunction,
@@ -575,10 +582,10 @@ class JsWebViewContext internal constructor(
         )
     }
 
-    private fun executeWebViewMessageBlocking(
+    private fun awaitWebViewReply(
         message: JsWebViewMessage,
         operation: String,
-        scriptChars: Int? = null,
+        scriptChars: Int?,
     ): JsWebViewProtocolValue {
         drainDeallocatedHandles()
         val diagnostics = JsWebViewRequestDiagnostics(this.id, operation, runtimeDiagnostics, timeSource)
@@ -598,15 +605,8 @@ class JsWebViewContext internal constructor(
             // context even if a reply arrives later; the submitted operation must not be retried.
             // This runs on the context's dispatcher after completed replies have been decoded.
             if (nativeFailure || error is JsWebViewContextTimeoutException) {
-                try {
-                    core.closeWithCause(error)
-                    // Native cleanup may finish later. Keep its failure attached to the original request error.
-                    closeAsync().invokeOnCompletion { failure ->
-                        if (failure != null && failure !== error) error.addSuppressed(failure)
-                    }
-                } catch (failure: Throwable) {
-                    if (failure !== error) error.addSuppressed(failure)
-                }
+                // The close job records cleanup failures on the original error, including deferred native disposal.
+                runCatching { core.closeWithCause(error) }
             }
             throw error
         } finally {
@@ -623,11 +623,18 @@ class JsWebViewContext internal constructor(
         complete: JsWebViewRequestCompletion,
     ): Int {
         var id = -1
-        withPendingRequests {
-            if (!core.isClosed) {
-                id = requestId++
-                it[id] = JsWebViewPendingRequest(request, complete)
+        val termination =
+            withPendingRequests {
+                val failure = webView?.rendererTermination?.terminationCause
+                if (!core.isClosed && failure == null) {
+                    id = requestId++
+                    it[id] = JsWebViewPendingRequest(request, complete)
+                }
+                failure
             }
+        if (termination != null) {
+            complete(Result.failure(termination), true)
+            return -1
         }
         if (id < 0) {
             complete(Result.failure(IllegalStateException("JsContext is closed")), false)
@@ -664,7 +671,14 @@ class JsWebViewContext internal constructor(
         request: JsWebViewBlockingRequest<JsWebViewProtocolValue>? = null,
         scriptChars: Int? = null,
     ) {
-        val initializedWebView = getOrCreateWebView()
+        val initializedWebView =
+            try {
+                getOrCreateWebView()
+            } catch (error: Throwable) {
+                if (request == null) throw error
+                completeRequest(requestId, Result.failure(error), nativeFailure = true)
+                return
+            }
         val changes =
             pendingRequestsLock.withLock {
                 if (pendingHandleRefCountChanges.isEmpty()) {
@@ -715,38 +729,72 @@ class JsWebViewContext internal constructor(
         }
     }
 
-    private fun takePendingRequests(): List<JsWebViewRequestCompletion> =
-        withPendingRequests { requests ->
-            buildList(requests.size) {
-                requests.forEachValue { add(it.complete) }
-            }.also { requests.clear() }
-        }
+    private fun JsWebViewPendingRequests.drainCompletions(): List<JsWebViewRequestCompletion> =
+        buildList(size) { forEachValue { add(it.complete) } }.also { clear() }
 
     private fun getOrCreateWebView(): JsWebView {
         check(!core.isClosed) { "JsContext is closed" }
-        webView?.let { return it }
-        val factory = checkNotNull(createWebView) { "JsWebView factory has already been used" }
-        createWebView = null
-        return factory(id).also { createdWebView ->
+        webView?.let { existing ->
+            existing.rendererTermination.terminationCause?.let { throw it }
+            return existing
+        }
+        val creation = JsWebViewCreation(id)
+        val acquire =
+            pendingRequestsLock.withLock {
+                check(!core.isClosed) { "JsContext is closed" }
+                checkNotNull(createAdapter) { "JsWebView factory has already been used" }.also {
+                    createAdapter = null
+                    creatingWebView = creation
+                }
+            }
+        try {
+            val created = acquire(creation)
+            pendingRequestsLock.withLock {
+                if (creatingWebView === creation) {
+                    created.onMessage = webViewMessageHandler::handle
+                    webView = created
+                    creatingWebView = null
+                }
+            }
+            val observer = created.rendererTermination.invokeOnTermination(::onRendererTerminated)
+            invokeOnClose { observer.dispose() }
+            created.rendererTermination.terminationCause?.let { throw it }
+            check(!core.isClosed) { "JsContext is closed" }
+            runtimeDiagnostics.record(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
+            created.initializeRuntime(runtimeDiagnostics::record)
+            return created
+        } finally {
+            creation.cancelIfNotStarted()
+        }
+    }
+
+    private fun onRendererTerminated(error: Throwable) {
+        core.recordCloseCause(error)
+        val requests = withPendingRequests { it.drainCompletions() }
+        requests.forEach { it(Result.failure(error), true) }
+        // Only the owning thread may release JS handles. An unattached context observes the failure on its next request.
+        val loop = core.eventLoop ?: return
+        if (blockingCallDepth == 0) {
+            core.closeAsync()
+        } else {
+            // A bridge reply can already be published while its caller is still building the JsValue.
             try {
-                createdWebView.onMessage = webViewMessageHandler::handle
-                runtimeDiagnostics.record(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
-                createdWebView.initializeRuntime(runtimeDiagnostics::record)
-                webView = createdWebView
-            } catch (e: Throwable) {
-                createdWebView.onMessage = {}
-                runCatching { createdWebView.disposeAndClose() }
-                throw e
+                loop.dispatch(force = true) { core.closeAsync() }
+            } catch (_: Exception) {
+                // A dispatcher that rejects the task cannot deliver the reply on a later turn.
+                core.closeAsync()
             }
         }
     }
 
     private fun closeWebView(): Deferred<Unit> {
+        val creation = pendingRequestsLock.withLock { creatingWebView.also { creatingWebView = null } }
+        if (creation != null) return creation.closeAsync()
         val initializedWebView = webView
         webView = null
         if (initializedWebView != null) {
             initializedWebView.onMessage = {}
-            return initializedWebView.disposeAndClose()
+            return initializedWebView.closeAsync()
         }
         return CompletableDeferred(Unit)
     }
@@ -809,8 +857,9 @@ private fun JsWebViewContext.createWebViewProtocolValue(value: JsValue): JsWebVi
         else -> throw IllegalArgumentException("Cannot pass $value to JsWebViewContext")
     }
 
-private fun JsWebViewContext.createWebViewValue(value: JsWebViewProtocolValue): JsValue =
-    when (value.type) {
+private fun JsWebViewContext.createWebViewValue(value: JsWebViewProtocolValue): JsValue {
+    core.checkOpen()
+    return when (value.type) {
         JsWebViewProtocolValueType.NULL -> {
             NULL
         }
@@ -848,6 +897,7 @@ private fun JsWebViewContext.createWebViewValue(value: JsWebViewProtocolValue): 
             }
         }
     }
+}
 
 private fun JsWebViewContext.createWebViewObject(
     handle: Int,

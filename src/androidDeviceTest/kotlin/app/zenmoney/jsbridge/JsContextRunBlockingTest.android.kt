@@ -111,6 +111,28 @@ class JsContextRunBlockingTest {
     }
 
     @Test
+    fun createsWebViewOnWorkerWhileMainRunsABridgeCallback() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        JsWebViewContext.setDefaultAndroidContext(instrumentation.targetContext)
+        var outcome: Result<Int>? = null
+        instrumentation.runOnMainSync {
+            outcome =
+                runCatching {
+                    JsContext.runBlocking {
+                        withTimeout(15_000) {
+                            withContext(Dispatchers.Default) {
+                                JsWebViewContext().use { context ->
+                                    context.evaluateScript("40 + 2").use { it.int }
+                                }
+                            }
+                        }
+                    }
+                }
+        }
+        assertEquals(42, checkNotNull(outcome).getOrThrow())
+    }
+
+    @Test
     fun supportsJsEngineContextFromMainThread() {
         var result: Int? = null
 

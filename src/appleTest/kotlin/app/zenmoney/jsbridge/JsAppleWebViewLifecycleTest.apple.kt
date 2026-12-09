@@ -1,6 +1,8 @@
 package app.zenmoney.jsbridge
 
+import app.zenmoney.jsbridge.webview.AppleJsWebView
 import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_BRIDGE
+import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_IOS_HANDLER
 import app.zenmoney.jsbridge.webview.createTestWebViewRequest
 import kotlinx.cinterop.ExperimentalForeignApi
 import platform.CoreGraphics.CGRectMake
@@ -13,10 +15,61 @@ import platform.darwin.dispatch_get_main_queue
 import platform.darwin.dispatch_queue_create
 import platform.darwin.dispatch_sync
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 
 @OptIn(ExperimentalForeignApi::class)
 class JsAppleWebViewLifecycleTest {
+    @Test
+    fun sharedControllerRejectsASecondAttachmentUntilTheFirstCloses() {
+        onMainThread {
+            val configuration = WKWebViewConfiguration()
+            val first = JsWebViewBinding(WKWebView(CGRectMake(0.0, 0.0, 0.0, 0.0), configuration))
+            val second = JsWebViewBinding(WKWebView(CGRectMake(0.0, 0.0, 0.0, 0.0), configuration))
+            val releases = mutableListOf<JsWebViewBinding<WKWebView>>()
+
+            fun attach(binding: JsWebViewBinding<WKWebView>) =
+                JsWebViewContext(acquireWebView = { binding }, releaseWebView = { releases += it })
+
+            attach(first).use { active ->
+                active.evaluateScript("globalThis.value = 41").close()
+                attach(second).use { rejected ->
+                    val error = assertFailsWith<IllegalStateException> { rejected.evaluateScript("0").close() }
+                    assertContains(error.message.orEmpty(), "WKUserContentController")
+                }
+                assertEquals(listOf(second), releases)
+                assertEquals(42, active.evaluateScript("value + 1").use { it.int })
+            }
+            attach(second).use { replacement ->
+                assertEquals(43, replacement.evaluateScript("43").use { it.int })
+            }
+            assertEquals(listOf(second, first, second), releases)
+        }
+    }
+
+    @Test
+    fun sharedControllerDeliversMessagesOnlyFromTheAttachedWebView() {
+        onMainThread {
+            val configuration = WKWebViewConfiguration()
+            val owner = WKWebView(CGRectMake(0.0, 0.0, 0.0, 0.0), configuration)
+            val sibling = WKWebView(CGRectMake(0.0, 0.0, 0.0, 0.0), configuration)
+            AppleJsWebView(JsWebViewBinding(owner), 1, {}).use { adapter ->
+                val messages = mutableListOf<String>()
+                val received = createTestWebViewRequest<Unit>("message from the attached WebView")
+                adapter.onMessage = { message ->
+                    messages += message
+                    if (message == "owner") received.complete(Result.success(Unit))
+                }
+                val handler = "window.webkit.messageHandlers.$JS_WEB_VIEW_IOS_HANDLER"
+                sibling.evaluateString("$handler.postMessage('sibling'); 'sent'")
+                owner.evaluateString("$handler.postMessage('owner'); 'sent'")
+                received.await()
+                assertEquals(listOf("owner"), messages)
+            }
+        }
+    }
+
     @Test
     fun closingExternalWebViewContextOnMainThreadPreservesEvaluationOrdering() {
         onMainThread {
@@ -42,7 +95,8 @@ class JsAppleWebViewLifecycleTest {
             configuration.userContentController = WKUserContentController()
             webView = WKWebView(frame = CGRectMake(0.0, 0.0, 0.0, 0.0), configuration = configuration)
         }
-        val context = JsWebViewContext(webView, disposeWebView = {})
+        val binding = JsWebViewBinding(webView)
+        val context = JsWebViewContext(acquireWebView = { binding }, releaseWebView = {})
         try {
             webView.evaluateString(
                 """
@@ -82,7 +136,7 @@ class JsAppleWebViewLifecycleTest {
             assertEquals("undefined", webView.evaluateString("typeof $JS_WEB_VIEW_BRIDGE"))
             assertEquals("queued-before-close,dispose", webView.evaluateString("__lifecycleEvents.join(',')"))
             assertEquals("true", webView.evaluateString("String(__bridgeMaps.length > 0 && __bridgeMaps.every(map => map.size === 0))"))
-            JsWebViewContext(webView, disposeWebView = {}).use { replacement ->
+            JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { replacement ->
                 assertEquals(
                     42,
                     replacement.evaluateScript("globalThis.__replacementBridge = $JS_WEB_VIEW_BRIDGE; 6 * 7").use { it.int },

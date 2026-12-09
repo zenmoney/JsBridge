@@ -1,6 +1,8 @@
 package app.zenmoney.jsbridge
 
 import app.zenmoney.jsbridge.webview.AppleJsWebView
+import app.zenmoney.jsbridge.webview.JsWebView
+import app.zenmoney.jsbridge.webview.JsWebViewCreation
 import app.zenmoney.jsbridge.webview.JsWebViewMessage
 import app.zenmoney.jsbridge.webview.assertNativeWebViewEvaluationEvents
 import app.zenmoney.jsbridge.webview.createJsWebView
@@ -11,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.withContext
 import platform.CoreGraphics.CGRectMake
+import platform.Foundation.NSThread
 import platform.Foundation.NSURL
 import platform.WebKit.WKNavigation
 import platform.WebKit.WKNavigationDelegateProtocol
@@ -23,11 +26,12 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 class JsWebViewContextTest : JsWebViewContextBaseTest() {
     @Test
     fun reportsRuntimeInstallationAndEvaluationEvents() {
-        assertNativeWebViewEvaluationEvents(createJsWebView(1))
+        assertNativeWebViewEvaluationEvents(createJsWebView(JsWebViewCreation(1)))
     }
 
     override fun createContext(): JsContext = JsWebViewContext()
@@ -58,6 +62,7 @@ class JsWebViewContextTest : JsWebViewContextBaseTest() {
     @OptIn(ExperimentalForeignApi::class)
     fun executesOnPageWithStrictCsp() {
         val webView = WKWebView(CGRectMake(0.0, 0.0, 0.0, 0.0), WKWebViewConfiguration())
+        val binding = JsWebViewBinding(webView)
         val loaded = createTestWebViewRequest<Unit>("CSP test page load")
         val delegate =
             object : NSObject(), WKNavigationDelegateProtocol {
@@ -77,7 +82,7 @@ class JsWebViewContextTest : JsWebViewContextBaseTest() {
             loaded.await()
             // Keep the weakly held navigation delegate alive throughout loading.
             assertSame(delegate, webView.navigationDelegate)
-            JsWebViewContext(webView, disposeWebView = {}).use { context ->
+            JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { context ->
                 assertWebViewWorksWithStrictCsp(context)
                 runBrowserTimerTest { assertWebViewAsyncWorksWithStrictCsp(context) }
             }
@@ -90,13 +95,14 @@ class JsWebViewContextTest : JsWebViewContextBaseTest() {
     @OptIn(ExperimentalForeignApi::class)
     fun staleCommandDoesNotMutateAReplacementContext() {
         val webView = WKWebView(CGRectMake(0.0, 0.0, 0.0, 0.0), WKWebViewConfiguration())
-        lateinit var oldAdapter: AppleJsWebView
-        JsWebViewContext { contextId ->
-            AppleJsWebView(webView, contextId, disposeWebView = {}).also { oldAdapter = it }
-        }.use { first ->
+        val binding = JsWebViewBinding(webView)
+        lateinit var oldAdapter: JsWebView
+        JsWebViewContext(createAdapter = { creation ->
+            creation.attachOnWebViewThread({ binding }, {}, ::AppleJsWebView).also { oldAdapter = it }
+        }).use { first ->
             first.evaluateScript("1").close()
         }
-        JsWebViewContext(webView, disposeWebView = {}).use { replacement ->
+        JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { replacement ->
             replacement.evaluateScript("globalThis.sessionValue = 'replacement'").close()
             oldAdapter.evaluateJavaScript(
                 JsWebViewMessage.WrapScript("globalThis.sessionValue = 'stale'").toScript(),
@@ -105,6 +111,38 @@ class JsWebViewContextTest : JsWebViewContextBaseTest() {
                 assertEquals("replacement", value.toString())
             }
         }
+    }
+
+    @Test
+    @OptIn(ExperimentalForeignApi::class)
+    fun lazilyAcquiresAndReleasesTheSameBindingOnMain() {
+        var acquisitions = 0
+        var releases = 0
+        lateinit var acquired: JsWebViewBinding<WKWebView>
+
+        fun context() =
+            JsWebViewContext(
+                acquireWebView = {
+                    assertTrue(NSThread.isMainThread())
+                    acquisitions++
+                    JsWebViewBinding(WKWebView(CGRectMake(0.0, 0.0, 0.0, 0.0), WKWebViewConfiguration())).also { acquired = it }
+                },
+                releaseWebView = {
+                    assertTrue(NSThread.isMainThread())
+                    assertSame(acquired, it)
+                    releases++
+                },
+            )
+
+        context().close()
+        assertEquals(0, acquisitions)
+        assertEquals(0, releases)
+        context().use { context ->
+            repeat(2) { context.evaluateScript("42").close() }
+            context.closeAsync()
+        }
+        assertEquals(1, acquisitions)
+        assertEquals(1, releases)
     }
 
     @Test

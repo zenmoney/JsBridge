@@ -2,6 +2,8 @@ package app.zenmoney.jsbridge
 
 import app.zenmoney.jsbridge.webview.JsWebView
 import app.zenmoney.jsbridge.webview.JsWebViewEvaluationEvent
+import app.zenmoney.jsbridge.webview.TestJsWebView
+import app.zenmoney.jsbridge.webview.testJsWebViewContext
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertContains
@@ -17,6 +19,101 @@ import kotlin.time.TestTimeSource
 
 class JsWebViewRequestFailureTest {
     @Test
+    fun rendererTerminationAfterReplyPreservesTheValueOrTheOriginalCloseCause() =
+        runTest {
+            val loop = JsEventLoop(coroutineContext)
+            try {
+                for (closeBeforeDecode in listOf(false, true)) {
+                    val failure = IllegalStateException("Renderer terminated")
+                    val webView =
+                        FailureReportingWebView { script, _ ->
+                            reply(script, 42)
+                            rendererTermination.notifyTerminated(failure)
+                            if (closeBeforeDecode) testScheduler.runCurrent()
+                        }
+                    testJsWebViewContext { webView }.use { context ->
+                        context.core.eventLoop = loop
+                        jsScoped(context) {
+                            if (closeBeforeDecode) {
+                                assertSame(failure, assertFailsWith<IllegalStateException> { eval("42") })
+                            } else {
+                                assertEquals(42, eval("42").int)
+                            }
+                        }
+                        testScheduler.runCurrent()
+                        assertTrue(context.isClosed)
+                        context.invokeOnClose { assertSame(failure, it) }
+                    }
+                }
+            } finally {
+                loop.cancel()
+            }
+        }
+
+    @Test
+    fun explicitCloseAfterAReplyPreservesTheReportedRendererFailure() =
+        runTest {
+            val loop = JsEventLoop(coroutineContext)
+            try {
+                for (closeAsync in listOf(false, true)) {
+                    val failure = IllegalStateException("Renderer terminated")
+                    val webView =
+                        FailureReportingWebView { script, _ ->
+                            reply(script, 42)
+                            rendererTermination.notifyTerminated(failure)
+                        }
+                    val context = testJsWebViewContext { webView }
+                    val causes = mutableListOf<Throwable?>()
+                    context.use {
+                        it.core.eventLoop = loop
+                        it.invokeOnClose { cause -> causes += cause }
+                        assertEquals(42, it.evaluateScript("42").use { value -> value.int })
+                        if (closeAsync) it.closeAsync()
+                    }
+                    testScheduler.runCurrent()
+                    context.invokeOnClose { causes += it }
+                    assertEquals(listOf<Throwable?>(failure, failure), causes)
+                }
+            } finally {
+                loop.cancel()
+            }
+        }
+
+    @Test
+    fun rendererTerminationReachesAnActiveOrIdleContext() {
+        for (terminateDuringRequest in listOf(true, false)) {
+            val original = IllegalStateException("Renderer terminated")
+            var submissions = 0
+            val webView =
+                FailureReportingWebView { script, _ ->
+                    submissions++
+                    if (terminateDuringRequest) rendererTermination.notifyTerminated(original) else reply(script, 42)
+                }
+            testJsWebViewContext { webView }.use { context ->
+                if (!terminateDuringRequest) {
+                    assertEquals(42, context.evaluateScript("42").use { it.int })
+                    webView.rendererTermination.notifyTerminated(original)
+                }
+                assertSame(original, assertFailsWith<IllegalStateException> { context.evaluateScript("43") })
+                assertTrue(context.isClosed)
+                assertEquals(1, submissions)
+            }
+        }
+    }
+
+    @Test
+    fun aTerminatedRendererRejectsReplacementDocumentsBeforeTheirFirstSubmission() {
+        val failure = IllegalStateException("Renderer terminated")
+        val webView = FailureReportingWebView { _, _ -> error("Submitted to a dead renderer") }
+        assertTrue(webView.rendererTermination.notifyTerminated(failure))
+        assertFalse(webView.rendererTermination.notifyTerminated(IllegalStateException("Duplicate notification")))
+        testJsWebViewContext { webView }.use { context ->
+            assertSame(failure, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
+            assertTrue(context.isClosed)
+        }
+    }
+
+    @Test
     fun preparationReplyAtExpiredDeadlineCanExecuteBeforeWaiterTimesOut() {
         val clock = TestTimeSource()
         var executions = 0
@@ -31,7 +128,7 @@ class JsWebViewRequestFailureTest {
                     onMessage("""["x",1,"prepared"]""")
                 }
             }
-        JsWebViewContext(webView, clock).use { context ->
+        testJsWebViewContext(clock) { webView }.use { context ->
             assertEquals(42, context.evaluateScript("42").use { it.int })
             assertEquals(1, executions)
             assertFalse(context.isClosed)
@@ -58,7 +155,7 @@ class JsWebViewRequestFailureTest {
                     onMessage("""["x",1,"prepared"]""")
                 }
             }
-        JsWebViewContext(webView, clock).use { context ->
+        testJsWebViewContext(clock) { webView }.use { context ->
             assertEquals(42, context.evaluateScript(source).use { it.int })
             assertEquals(1, preparations)
             assertEquals(1, executions)
@@ -80,7 +177,7 @@ class JsWebViewRequestFailureTest {
                         if (startExecution) onMessage("""["x",1,"prepared"]""")
                     }
                 }
-            JsWebViewContext(webView, clock).use { context ->
+            testJsWebViewContext(clock) { webView }.use { context ->
                 val failure = assertFailsWith<JsWebViewContextTimeoutException> { context.evaluateScript(source) }
                 val snapshot = assertNotNull(failure.diagnostics)
                 assertEquals(if (startExecution) "script-execution" else "script-preparation", snapshot.phase)
@@ -103,7 +200,7 @@ class JsWebViewRequestFailureTest {
                 onFailure(failure)
                 onMessage("""["x",1,"prepared"]""")
             }
-        JsWebViewContext(webView, clock).use { context ->
+        testJsWebViewContext(clock) { webView }.use { context ->
             assertSame(failure, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
             assertTrue(context.isClosed)
             assertTrue(webView.closed)
@@ -113,7 +210,7 @@ class JsWebViewRequestFailureTest {
     private val observed = mutableListOf<Pair<JsWebViewContext, Throwable?>>()
 
     private fun createContext(webView: JsWebView): JsWebViewContext =
-        JsWebViewContext(webView).also { context ->
+        testJsWebViewContext { webView }.also { context ->
             context.invokeOnClose { error -> observed += context to error }
         }
 
@@ -278,7 +375,7 @@ class JsWebViewRequestFailureTest {
     fun disposingObserverDoesNotPreventFailureCleanup() {
         val original = IllegalStateException("Native execution failed")
         val webView = FailureReportingWebView { _, onFailure -> onFailure(original) }
-        JsWebViewContext(webView).use { context ->
+        testJsWebViewContext { webView }.use { context ->
             val registration = context.invokeOnClose { error -> observed += context to error }
             registration.dispose()
             registration.dispose()
@@ -293,7 +390,7 @@ class JsWebViewRequestFailureTest {
     fun disposingOneRegistrationKeepsAnotherForTheSameHandler() {
         val failure = IllegalStateException("Native execution failed")
         val webView = FailureReportingWebView { _, onFailure -> onFailure(failure) }
-        JsWebViewContext(webView).use { context ->
+        testJsWebViewContext { webView }.use { context ->
             val handler: (Throwable?) -> Unit = { error -> observed += context to error }
             val first = context.invokeOnClose(handler)
             val second = context.invokeOnClose(handler)
@@ -314,8 +411,8 @@ class JsWebViewRequestFailureTest {
         val secondWebView = FailureReportingWebView { _, onFailure -> onFailure(secondFailure) }
         val firstObserved = mutableListOf<Throwable?>()
         val secondObserved = mutableListOf<Throwable?>()
-        JsWebViewContext(firstWebView).use { first ->
-            JsWebViewContext(secondWebView).use { second ->
+        testJsWebViewContext { firstWebView }.use { first ->
+            testJsWebViewContext { secondWebView }.use { second ->
                 first.invokeOnClose { firstObserved += it }
                 second.invokeOnClose { secondObserved += it }
 
@@ -534,19 +631,12 @@ class JsWebViewRequestFailureTest {
 private class FailureReportingWebView(
     private val closeFailure: Throwable? = null,
     private val execute: FailureReportingWebView.(String, (Throwable) -> Unit) -> Unit,
-) : JsWebView {
-    override var onMessage: (String) -> Unit = {}
+) : TestJsWebView() {
     var closed = false
         private set
 
     var reportEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit = {}
         private set
-
-    override fun initializeRuntime() = Unit
-
-    override fun initializeRuntime(onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit) {
-        onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
-    }
 
     override fun evaluateJavaScript(script: String) = Unit
 
@@ -557,13 +647,6 @@ private class FailureReportingWebView(
     ) {
         reportEvaluationEvent = onEvaluationEvent
         onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED)
-        evaluateJavaScript(script, onFailure)
-    }
-
-    override fun evaluateJavaScript(
-        script: String,
-        onFailure: (Throwable) -> Unit,
-    ) {
         execute(script, onFailure)
     }
 

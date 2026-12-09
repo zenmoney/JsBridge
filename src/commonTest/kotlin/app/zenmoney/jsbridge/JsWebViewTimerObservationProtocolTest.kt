@@ -6,9 +6,11 @@ import app.zenmoney.jsbridge.JsEventLoopPolicy.ExistingApiAction.REPLACE
 import app.zenmoney.jsbridge.JsEventLoopPolicy.MissingApiAction.INSTALL
 import app.zenmoney.jsbridge.JsEventLoopPolicy.MissingApiAction.SKIP
 import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_ANDROID_INTERFACE
-import app.zenmoney.jsbridge.webview.JsWebView
+import app.zenmoney.jsbridge.webview.JsWebViewEvaluationEvent
 import app.zenmoney.jsbridge.webview.JsWebViewMessage
 import app.zenmoney.jsbridge.webview.JsWebViewProtocolValue
+import app.zenmoney.jsbridge.webview.TestJsWebView
+import app.zenmoney.jsbridge.webview.testJsWebViewContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.TestScope
@@ -586,7 +588,7 @@ class JsWebViewTimerObservationProtocolTest {
                         JsUndefined()
                     }
             }
-            val context = JsWebViewContext(webView)
+            val context = testJsWebViewContext { webView }
             val eventLoop = JsEventLoop(coroutineContext)
             try {
                 if (attachOnEntry) {
@@ -613,8 +615,7 @@ class JsWebViewTimerObservationProtocolTest {
 
 private class TimerProtocolWebView(
     private val backing: JsEngineContext,
-) : JsWebView {
-    override var onMessage: (String) -> Unit = {}
+) : TestJsWebView() {
     var delayTimerNotifications = false
     var delayCallbackReplies = false
     val delayedCallbackReplies = mutableListOf<String>()
@@ -713,6 +714,7 @@ private class TimerProtocolWebView(
 
     override fun evaluateJavaScript(
         script: String,
+        onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
         onFailure: (Throwable) -> Unit,
     ) {
         if (CALLBACK_REPLY.containsMatchIn(script)) callbackReplyAcknowledgements++
@@ -723,8 +725,6 @@ private class TimerProtocolWebView(
             evaluateJavaScript(script)
         }
     }
-
-    override fun close() {}
 
     private companion object {
         val CALLBACK_REPLY = Regex("""\.dispatch\(\["[+-]",""")

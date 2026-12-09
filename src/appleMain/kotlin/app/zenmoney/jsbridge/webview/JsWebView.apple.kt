@@ -1,16 +1,20 @@
 package app.zenmoney.jsbridge.webview
 
+import app.zenmoney.jsbridge.JsWebViewBinding
 import app.zenmoney.jsbridge.JsWebViewContextDetachedException
+import app.zenmoney.jsbridge.JsWebViewRendererTerminationSignal
 import kotlinx.cinterop.ExperimentalForeignApi
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.completeWith
+import kotlinx.cinterop.objcPtr
 import platform.CoreFoundation.CFRunLoopRunInMode
 import platform.CoreFoundation.kCFRunLoopDefaultMode
 import platform.CoreGraphics.CGRectMake
+import platform.Foundation.NSHashTable
+import platform.Foundation.NSHashTableObjectPointerPersonality
+import platform.Foundation.NSHashTableWeakMemory
 import platform.Foundation.NSNumber
 import platform.Foundation.NSString
 import platform.Foundation.NSThread
+import platform.WebKit.WKNavigationDelegateProtocol
 import platform.WebKit.WKScriptMessage
 import platform.WebKit.WKScriptMessageHandlerProtocol
 import platform.WebKit.WKUserContentController
@@ -25,50 +29,43 @@ import platform.darwin.dispatch_semaphore_signal
 import platform.darwin.dispatch_semaphore_wait
 import platform.darwin.dispatch_sync
 import platform.darwin.dispatch_time
-import kotlin.concurrent.Volatile
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 
-private val pendingWebViewCleanups = JsWebViewDeferredCleanup<WKWebView>()
-
 @OptIn(ExperimentalForeignApi::class)
-internal actual fun createJsWebView(contextId: Int): JsWebView = AppleJsWebView(createWebView(), contextId)
-
-@OptIn(ExperimentalForeignApi::class)
-internal fun createJsWebView(
-    contextId: Int,
-    configuration: WKWebViewConfiguration,
-): JsWebView = AppleJsWebView(createWebView(configuration), contextId)
-
-@OptIn(ExperimentalForeignApi::class)
-private fun createWebView(): WKWebView {
-    if (NSThread.isMainThread()) {
-        return createWebViewOnMainThread()
-    }
-    var webView: WKWebView? = null
-    dispatch_sync(dispatch_get_main_queue()) {
-        webView = createWebViewOnMainThread()
-    }
-    return checkNotNull(webView)
+internal actual fun createJsWebView(creation: JsWebViewCreation): JsWebView {
+    // WKWebView holds its delegate weakly. The release callback keeps it alive until cleanup.
+    val delegate = RendererTerminationDelegate()
+    return creation.attachOnWebViewThread(
+        acquireWebView = {
+            val config = WKWebViewConfiguration().apply { userContentController = WKUserContentController() }
+            val webView = WKWebView(frame = CGRectMake(0.0, 0.0, 0.0, 0.0), configuration = config)
+            webView.navigationDelegate = delegate
+            JsWebViewBinding(webView, delegate.rendererTermination)
+        },
+        releaseWebView = { binding ->
+            if (binding.webView.navigationDelegate === delegate) binding.webView.navigationDelegate = null
+            binding.webView.stopLoading()
+        },
+        createAdapter = ::AppleJsWebView,
+    )
 }
 
-@OptIn(ExperimentalForeignApi::class)
-private fun createWebViewOnMainThread(): WKWebView {
-    val configuration = WKWebViewConfiguration()
-    configuration.userContentController = WKUserContentController()
-    return WKWebView(frame = CGRectMake(0.0, 0.0, 0.0, 0.0), configuration = configuration)
+private class RendererTerminationDelegate :
+    NSObject(),
+    WKNavigationDelegateProtocol {
+    val rendererTermination = JsWebViewRendererTerminationSignal()
+
+    override fun webViewWebContentProcessDidTerminate(webView: WKWebView) {
+        rendererTermination.notifyTerminated(IllegalStateException("WKWebView content process terminated"))
+    }
 }
 
-@OptIn(ExperimentalForeignApi::class)
-private fun createWebView(configuration: WKWebViewConfiguration): WKWebView {
-    if (NSThread.isMainThread()) {
-        return WKWebView(frame = CGRectMake(0.0, 0.0, 0.0, 0.0), configuration = configuration)
-    }
-    var webView: WKWebView? = null
-    dispatch_sync(dispatch_get_main_queue()) {
-        webView = WKWebView(frame = CGRectMake(0.0, 0.0, 0.0, 0.0), configuration = configuration)
-    }
-    return checkNotNull(webView)
+internal actual fun runOnWebViewThreadBlocking(block: () -> JsWebView): JsWebView {
+    if (NSThread.isMainThread()) return block()
+    var result: Result<JsWebView>? = null
+    dispatch_sync(dispatch_get_main_queue()) { result = runCatching(block) }
+    return checkNotNull(result).getOrThrow()
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -91,78 +88,39 @@ internal actual class JsWebViewRequestSignal {
     }
 }
 
+// Main-thread only. WebKit registers message handler names per controller, including across WebViews.
+private val attachedContentControllers = NSHashTable.hashTableWithOptions(NSHashTableWeakMemory or NSHashTableObjectPointerPersonality)
+
 internal class AppleJsWebView(
-    private val webView: WKWebView,
-    private val contextId: Int,
-    private val disposeWebView: (WKWebView) -> Unit = WKWebView::stopLoading,
-) : JsWebView {
-    private val messageHandler = AppleMessageHandler(this)
-
-    @Volatile
-    private var isClosed = false
-
-    private val closeCompletion = CompletableDeferred<Unit>()
-
-    // Accessed only on the WebView thread; logical closure can precede deferred native disposal.
-    private var nativeCleanupStarted = false
+    binding: JsWebViewBinding<WKWebView>,
+    contextId: Int,
+    releaseWebView: (JsWebViewBinding<WKWebView>) -> Unit,
+) : AbstractJsWebView<WKWebView>(contextId, binding, releaseWebView) {
+    private val contentController = webView.configuration.userContentController
 
     override var onMessage: (String) -> Unit = {}
 
     init {
-        runOnWebViewThreadBlocking {
-            pendingWebViewCleanups.finish(webView)
-            webView.configuration.userContentController.addScriptMessageHandler(messageHandler, JS_WEB_VIEW_IOS_HANDLER)
+        check(!attachedContentControllers.containsObject(contentController)) {
+            "Close the previous JsWebViewContext before reusing its WKUserContentController"
         }
+        contentController.addScriptMessageHandler(AppleMessageHandler(this), JS_WEB_VIEW_IOS_HANDLER)
+        attachedContentControllers.addObject(contentController)
     }
 
-    private val isOnWebViewThread: Boolean
-        get() = NSThread.isMainThread()
-
-    override fun close() {
-        val completion = disposeAndClose()
-        if (completion.isCompleted) completion.getCompleted()
+    override fun closeOnWebViewThread() {
+        contentController.removeScriptMessageHandlerForName(JS_WEB_VIEW_IOS_HANDLER)
+        attachedContentControllers.removeObject(contentController)
     }
 
-    override fun disposeAndClose(): Deferred<Unit> {
-        if (isClosed) return closeCompletion
-        isClosed = true
-        onMessage = {}
-        val cleanup =
-            pendingWebViewCleanups.enqueue(webView) {
-                closeCompletion.completeWith(
-                    runCatching {
-                        try {
-                            // Queued evaluations now skip this adapter, so submit disposal directly with its session guard.
-                            webView.evaluateJavaScript(
-                                "if ($JS_WEB_VIEW_BRIDGE && $JS_WEB_VIEW_BRIDGE.sessionId === $contextId) { $jsWebViewDisposeRuntimeScript }",
-                                null,
-                            )
-                        } finally {
-                            closeOnWebViewThread()
-                        }
-                    },
-                )
-            }
-        // Any cross-thread wait can deadlock if Main is waiting for this caller.
-        runOnWebViewThread { cleanup() }
-        return closeCompletion
+    override fun disposeRuntimeOnWebViewThread(script: String) {
+        webView.evaluateJavaScript(script, null)
     }
-
-    private fun closeOnWebViewThread() {
-        if (nativeCleanupStarted) return
-        nativeCleanupStarted = true
-        isClosed = true
-        onMessage = {}
-        webView.configuration.userContentController.removeScriptMessageHandlerForName(JS_WEB_VIEW_IOS_HANDLER)
-        disposeWebView(webView)
-    }
-
-    override fun initializeRuntime() = initializeRuntime({})
 
     override fun initializeRuntime(onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit) {
         onEvaluationEvent(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
         runOnWebViewThread {
-            if (isClosed) {
+            if (!isSessionActive) {
                 onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED)
                 return@runOnWebViewThread
             }
@@ -188,18 +146,13 @@ internal class AppleJsWebView(
 
     override fun evaluateJavaScript(
         script: String,
-        onFailure: (Throwable) -> Unit,
-    ) = evaluateJavaScript(script, {}, onFailure)
-
-    override fun evaluateJavaScript(
-        script: String,
         onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
         onFailure: (Throwable) -> Unit,
     ) {
         onEvaluationEvent(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
         runOnWebViewThread {
-            if (isClosed) {
-                onFailure(IllegalStateException("JsWebView is closed"))
+            if (!isSessionActive) {
+                onFailure(rendererTermination.terminationCause ?: IllegalStateException("JsWebView is closed"))
                 return@runOnWebViewThread
             }
             val guardedScript =
@@ -234,31 +187,22 @@ internal class AppleJsWebView(
 
     private fun evaluateInSession(script: String) {
         runOnWebViewThread {
-            if (!isClosed) webView.evaluateJavaScript(script, null)
+            if (isSessionActive) webView.evaluateJavaScript(script, null)
         }
     }
 
-    fun receiveMessage(message: NSString) {
+    fun receiveMessage(message: WKScriptMessage) {
         // Capture completed results before a later WK navigation callback closes the context.
         // Native function and Promise callbacks dispatch onto their event loop in the protocol handler.
-        if (!isClosed) onMessage(message.toString())
+        if (isClosed || message.webView.objcPtr() != webView.objcPtr()) return
+        (message.body as? NSString)?.let { onMessage(it.toString()) }
     }
 
-    private fun runOnWebViewThread(block: () -> Unit) {
-        if (isOnWebViewThread) {
+    override fun runOnWebViewThread(block: () -> Unit) {
+        if (NSThread.isMainThread()) {
             block()
         } else {
             dispatch_async(dispatch_get_main_queue()) {
-                block()
-            }
-        }
-    }
-
-    private fun runOnWebViewThreadBlocking(block: () -> Unit) {
-        if (isOnWebViewThread) {
-            block()
-        } else {
-            dispatch_sync(dispatch_get_main_queue()) {
                 block()
             }
         }
@@ -273,8 +217,6 @@ private class AppleMessageHandler(
         userContentController: WKUserContentController,
         didReceiveScriptMessage: WKScriptMessage,
     ) {
-        (didReceiveScriptMessage.body as? NSString)?.let { message ->
-            webView.receiveMessage(message)
-        }
+        webView.receiveMessage(didReceiveScriptMessage)
     }
 }

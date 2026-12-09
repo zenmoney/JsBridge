@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import app.zenmoney.jsbridge.webview.JsWebViewCreation
 import app.zenmoney.jsbridge.webview.assertNativeWebViewEvaluationEvents
 import app.zenmoney.jsbridge.webview.createJsWebView
 import kotlinx.coroutines.CoroutineDispatcher
@@ -18,11 +19,13 @@ import kotlin.test.assertEquals
 class JsWebViewContextTest : JsWebViewContextBaseTest() {
     @Test
     fun reportsRuntimeInstallationAndEvaluationEvents() {
-        JsWebViewContext.setDefaultAndroidContext(ApplicationProvider.getApplicationContext<Context>())
-        assertNativeWebViewEvaluationEvents(createJsWebView(1))
+        assertNativeWebViewEvaluationEvents(createJsWebView(JsWebViewCreation(1)))
     }
 
-    override fun createContext(): JsContext = JsWebViewContext(ApplicationProvider.getApplicationContext<Context>())
+    override fun createContext(): JsContext {
+        JsWebViewContext.setDefaultAndroidContext(ApplicationProvider.getApplicationContext<Context>())
+        return JsWebViewContext()
+    }
 
     override fun runAsyncRuntimeTest(block: suspend CoroutineScope.() -> Unit) =
         super.runAsyncRuntimeTest {

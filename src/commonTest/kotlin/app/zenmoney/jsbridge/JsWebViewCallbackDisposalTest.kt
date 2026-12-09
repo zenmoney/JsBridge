@@ -1,7 +1,7 @@
 package app.zenmoney.jsbridge
 
-import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_ANDROID_INTERFACE
-import app.zenmoney.jsbridge.webview.JsWebView
+import app.zenmoney.jsbridge.webview.testJsWebViewContext
+import app.zenmoney.jsbridge.webview.withEngineBackedWebView
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -23,27 +23,8 @@ class JsWebViewCallbackDisposalTest {
         script: String,
         pending: Boolean,
     ) = runTest {
-        JsEngineContext().use { backing ->
-            val webView =
-                object : JsWebView {
-                    override var onMessage: (String) -> Unit = {}
-
-                    override fun evaluateJavaScript(script: String) {
-                        backing.evaluateScript(script).close()
-                    }
-
-                    override fun close() {}
-                }
-            jsScoped(backing) {
-                eval("globalThis.window = globalThis; globalThis.$JS_WEB_VIEW_ANDROID_INTERFACE = {}")
-                val native = eval(JS_WEB_VIEW_ANDROID_INTERFACE) as JsObject
-                native["postMessage"] =
-                    JsFunction { args ->
-                        webView.onMessage(args[0].string)
-                        JsUndefined()
-                    }
-            }
-            val context = JsWebViewContext(webView)
+        withEngineBackedWebView { backing, webView ->
+            val context = testJsWebViewContext { webView }
             val eventLoop = JsEventLoop(coroutineContext)
             var nativeCalls = 0
             try {

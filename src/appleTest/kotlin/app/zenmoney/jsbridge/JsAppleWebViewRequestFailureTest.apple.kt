@@ -35,8 +35,9 @@ class JsAppleWebViewRequestFailureTest {
     fun timeoutReturnsWhileMainIsBlockedAndReplacementCanReuseWebView() {
         onMain {
             val webView = WKWebView(CGRectMake(0.0, 0.0, 0.0, 0.0), WKWebViewConfiguration())
+            val binding = JsWebViewBinding(webView)
             var disposals = 0
-            val context = JsWebViewContext(webView, disposeWebView = { disposals++ })
+            val context = JsWebViewContext(acquireWebView = { binding }, releaseWebView = { disposals++ })
             val started = dispatch_semaphore_create(0)
             val completed = dispatch_semaphore_create(0)
             var failure: Throwable? = null
@@ -71,7 +72,13 @@ class JsAppleWebViewRequestFailureTest {
                 assertFalse(cleanup.isCompleted)
 
                 // Reuse directly on Main, before it has processed the queued cleanup task.
-                JsWebViewContext(webView, disposeWebView = {}).use { replacement ->
+                JsWebViewContext(
+                    acquireWebView = {
+                        assertEquals(1, disposals)
+                        binding
+                    },
+                    releaseWebView = {},
+                ).use { replacement ->
                     assertEquals("undefined", replacement.evaluateScript("typeof __timedOutRequestRan").use { it.string })
                     assertEquals(1, disposals)
                     assertTrue(cleanup.isCompleted)
@@ -99,8 +106,9 @@ class JsAppleWebViewRequestFailureTest {
     fun closeOnMainCompletesNativeCleanupBeforeReturning() {
         onMain {
             val webView = WKWebView(CGRectMake(0.0, 0.0, 0.0, 0.0), WKWebViewConfiguration())
+            val binding = JsWebViewBinding(webView)
             var disposed = false
-            val context = JsWebViewContext(webView, disposeWebView = { disposed = true })
+            val context = JsWebViewContext(acquireWebView = { binding }, releaseWebView = { disposed = true })
             context.evaluateScript("42").close()
             context.close()
             assertTrue(disposed)
@@ -115,9 +123,10 @@ class JsAppleWebViewRequestFailureTest {
     ) {
         onMain {
             val webView = WKWebView(CGRectMake(0.0, 0.0, 0.0, 0.0), WKWebViewConfiguration())
+            val binding = JsWebViewBinding(webView)
             var disposed = false
             val context =
-                JsWebViewContext(webView, disposeWebView = {
+                JsWebViewContext(acquireWebView = { binding }, releaseWebView = {
                     disposed = true
                     failure?.let { throw it }
                 })
@@ -208,7 +217,8 @@ class JsAppleWebViewRequestFailureTest {
         onMain {
             webView = WKWebView(CGRectMake(0.0, 0.0, 0.0, 0.0), WKWebViewConfiguration())
         }
-        val context = JsWebViewContext(webView, disposeWebView = {})
+        val binding = JsWebViewBinding(webView)
+        val context = JsWebViewContext(acquireWebView = { binding }, releaseWebView = {})
         try {
             assertEquals(42, context.evaluateScript("42").use { it.int })
             block(webView, context)

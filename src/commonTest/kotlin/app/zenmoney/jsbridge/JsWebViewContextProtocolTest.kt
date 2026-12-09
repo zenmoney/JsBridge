@@ -4,11 +4,12 @@ import androidx.collection.intIntMapOf
 import app.zenmoney.jsbridge.serialization.ExpressionValueCodec
 import app.zenmoney.jsbridge.serialization.JsValueWire
 import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_BRIDGE
-import app.zenmoney.jsbridge.webview.JsWebView
 import app.zenmoney.jsbridge.webview.JsWebViewMessage
 import app.zenmoney.jsbridge.webview.JsWebViewProtocolValue
+import app.zenmoney.jsbridge.webview.TestJsWebView
 import app.zenmoney.jsbridge.webview.jsWebViewDisposeRuntimeScript
 import app.zenmoney.jsbridge.webview.jsWebViewRuntimeScript
+import app.zenmoney.jsbridge.webview.testJsWebViewContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -31,7 +32,7 @@ class JsWebViewContextProtocolTest {
                 val requestId = requestIdRegex.find(script)?.groupValues?.get(1) ?: return@FakeJsWebView
                 onMessage("""["r",$requestId,42]""")
             }
-        JsWebViewContext(webView).use { context ->
+        testJsWebViewContext { webView }.use { context ->
             context.evaluateScript("42").close()
             webView.onMessage("""["d",7]""")
             assertEquals(42, context.evaluateScript("42").use { it.int })
@@ -47,7 +48,7 @@ class JsWebViewContextProtocolTest {
                     onMessage("""["r",$id,["h",7]]""")
                 }
             val eventLoop = JsEventLoop(coroutineContext)
-            JsWebViewContext(webView).use { context ->
+            testJsWebViewContext { webView }.use { context ->
                 // This protocol fake only needs native cleanup dispatch, not the JS attachment script.
                 context.core.eventLoop = eventLoop
                 try {
@@ -85,7 +86,7 @@ class JsWebViewContextProtocolTest {
                     else -> onMessage("""["r",$requestId,42]""")
                 }
             }
-        JsWebViewContext(webView).use { context ->
+        testJsWebViewContext { webView }.use { context ->
             repeat(2) {
                 val exception = assertFailsWith<JsException> { context.evaluateScript("42") }
                 assertEquals("CSP blocked eval", exception.message)
@@ -107,7 +108,7 @@ class JsWebViewContextProtocolTest {
                 check(++requestCount <= 8) { "Exception inspection recursed" }
                 onMessage("""["e",$requestId,["h",$requestCount]]""")
             }
-        JsWebViewContext(webView).use { context ->
+        testJsWebViewContext { webView }.use { context ->
             val exception = assertFailsWith<JsException> { context.evaluateScript("throw hostileError") }
             assertEquals("JavaScript exception", exception.message)
             assertEquals("", exception.name)
@@ -131,7 +132,7 @@ class JsWebViewContextProtocolTest {
                     }
                 onMessage("""["r",$requestId,$result]""")
             }
-        val context = JsWebViewContext(webView)
+        val context = testJsWebViewContext { webView }
 
         ExpressionValueCodec.createDecoder(context).use { decoder ->
             context.createString("external").use { reference ->
@@ -169,7 +170,7 @@ class JsWebViewContextProtocolTest {
                     onMessage("""["r",${it.groupValues[1]},7]""")
                 }
             }
-        val context = JsWebViewContext(webView)
+        val context = testJsWebViewContext { webView }
 
         val result = context.evaluateScript("6 + 1")
 
@@ -194,7 +195,7 @@ class JsWebViewContextProtocolTest {
                     }
                 onMessage("""["r",$requestId,$result]""")
             }
-        val context = JsWebViewContext(webView)
+        val context = testJsWebViewContext { webView }
 
         context.evaluateScript("9007199254740993n").use { value ->
             assertEquals(9007199254740992.0, assertIs<JsNumber>(value).toNumber())
@@ -211,7 +212,7 @@ class JsWebViewContextProtocolTest {
     fun createsWebViewLazilyAndDoesNotCreateItOnClose() {
         var createCount = 0
         val context =
-            JsWebViewContext {
+            testJsWebViewContext {
                 createCount++
                 FakeJsWebView()
             }
@@ -230,7 +231,7 @@ class JsWebViewContextProtocolTest {
                     onMessage("""["r",${it.groupValues[1]},["u"]]""")
                 }
             }
-        val context = JsWebViewContext { webView }
+        val context = testJsWebViewContext { webView }
 
         context.evaluateScript("undefined")
         context.evaluateScript("undefined")
@@ -254,7 +255,7 @@ class JsWebViewContextProtocolTest {
                     }
                 onMessage("""["r",$requestId,$result]""")
             }
-        val context = JsWebViewContext(webView)
+        val context = testJsWebViewContext { webView }
 
         val value = JsUint8Array(context, byteArrayOf(0, 128.toByte(), 255.toByte()))
 
@@ -278,7 +279,7 @@ class JsWebViewContextProtocolTest {
                     onMessage("""["r",${it.groupValues[1]},$result]""")
                 }
             }
-        val context = JsWebViewContext(webView)
+        val context = testJsWebViewContext { webView }
         assertTrue(webView.scripts.isEmpty())
 
         val first = context.evaluateScript("globalThis.value = {}")
@@ -312,7 +313,7 @@ class JsWebViewContextProtocolTest {
                     onMessage("""["r",${it.groupValues[1]},["h",${nextHandle++}]]""")
                 }
             }
-        val context = JsWebViewContext(webView)
+        val context = testJsWebViewContext { webView }
         val values = List(3) { context.evaluateScript("({})") }
         val scriptCount = webView.scripts.size
 
@@ -337,7 +338,7 @@ class JsWebViewContextProtocolTest {
                     onMessage("""["r",${it.groupValues[1]},["h",7]]""")
                 }
             }
-        val context = JsWebViewContext(webView)
+        val context = testJsWebViewContext { webView }
         context.evaluateScript("globalThis.value = {}").close()
         context.evaluateScript("value").close()
         val scriptCount = webView.scripts.size
@@ -362,7 +363,7 @@ class JsWebViewContextProtocolTest {
                     onMessage("""["r",${it.groupValues[1]},["h",7]]""")
                 }
             }
-        val context = JsWebViewContext(webView)
+        val context = testJsWebViewContext { webView }
         context.evaluateScript("({})").close()
         rejectSubmission = true
         assertFailsWith<IllegalStateException> { context.evaluateScript("42") }
@@ -392,7 +393,7 @@ class JsWebViewContextProtocolTest {
                     onMessage("""["r",${it.groupValues[1]},["h",${nextHandle++}]]""")
                 }
             }
-        val context = JsWebViewContext(webView)
+        val context = testJsWebViewContext { webView }
         val first = context.evaluateScript("({})")
         val second = context.evaluateScript("({})")
         first.close()
@@ -421,7 +422,7 @@ class JsWebViewContextProtocolTest {
                     val result = if (script.contains("""dispatch(["f",""")) """["h",8589934600]""" else """["h",7]"""
                     onMessage("""["r",$id,$result]""")
                 }
-            val context = JsWebViewContext(webView)
+            val context = testJsWebViewContext { webView }
             val eventLoop = JsEventLoop(coroutineContext)
             context.core.eventLoop = eventLoop
             context.createFunction { context.UNDEFINED }
@@ -447,7 +448,7 @@ class JsWebViewContextProtocolTest {
                     onMessage("""["r",${it.groupValues[1]},["h",7]]""")
                 }
             }
-        val context = JsWebViewContext(webView)
+        val context = testJsWebViewContext { webView }
         context.evaluateScript("({})").close()
         val scriptCount = webView.scripts.size
 
@@ -466,7 +467,7 @@ class JsWebViewContextProtocolTest {
                     onMessage("""["r",${it.groupValues[1]},["h",7]]""")
                 }
             }
-        val context = JsWebViewContext(webView)
+        val context = testJsWebViewContext { webView }
         context.evaluateScript("({})")
         val scriptCount = webView.scripts.size
 
@@ -486,7 +487,7 @@ class JsWebViewContextProtocolTest {
                         evaluated.complete(Unit)
                     }
                 }
-            val context = JsWebViewContext(webView)
+            val context = testJsWebViewContext { webView }
             val result =
                 async(Dispatchers.Default) {
                     runCatching {
@@ -511,7 +512,7 @@ class JsWebViewContextProtocolTest {
                         evaluated.complete(Unit)
                     }
                 }
-            val context = JsWebViewContext(webView)
+            val context = testJsWebViewContext { webView }
             val result =
                 async(Dispatchers.Default) {
                     runCatching { context.evaluateScript("new Promise(() => {})") }
@@ -539,7 +540,7 @@ class JsWebViewContextProtocolTest {
                 },
                 onClose = { wasDisposed = true },
             )
-        val context = JsWebViewContext(webView)
+        val context = testJsWebViewContext { webView }
 
         context.evaluateScript("undefined")
         context.close()
@@ -551,8 +552,7 @@ class JsWebViewContextProtocolTest {
     private class FakeJsWebView(
         private val onClose: FakeJsWebView.() -> Unit = { isClosed = true },
         private val onEvaluate: FakeJsWebView.(String) -> Unit = {},
-    ) : JsWebView {
-        override var onMessage: (String) -> Unit = {}
+    ) : TestJsWebView() {
         val scripts = mutableListOf<String>()
         var isClosed = false
 

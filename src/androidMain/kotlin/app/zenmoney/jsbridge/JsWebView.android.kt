@@ -2,32 +2,23 @@ package app.zenmoney.jsbridge
 
 import android.content.Context
 import android.webkit.WebView
-import app.zenmoney.jsbridge.webview.createJsWebView
+import app.zenmoney.jsbridge.webview.AndroidJsWebView
 import app.zenmoney.jsbridge.webview.setDefaultWebViewContext
 
 fun JsWebViewContext.Companion.setDefaultAndroidContext(context: Context) = setDefaultWebViewContext(context)
 
-@Suppress("FunctionName")
-fun JsWebViewContext(context: Context): JsWebViewContext {
-    val applicationContext = context.applicationContext
-    return JsWebViewContext { contextId ->
-        createJsWebView(applicationContext, contextId)
-    }
-}
-
 /**
- * Initializes the adapter, native bridge and runtime lazily on the first JavaScript operation.
+ * Acquires a binding on Main on the first JavaScript operation. Each successful acquisition is
+ * paired with one release of the same binding on Main, including when attachment fails.
  * Use the first context before loading a page so the native bridge is registered before navigation.
- * After navigation, close the old context before using a new context for the same WebView.
- * Use `disposeWebView = {}` when the caller owns the WebView and wants to reuse it across documents.
+ * Close the previous document context before attaching another to the same binding.
+ * Forward native renderer termination to the binding's signal.
  */
 @Suppress("FunctionName")
 fun JsWebViewContext(
-    webView: WebView,
-    disposeWebView: (WebView) -> Unit = WebView::destroy,
+    acquireWebView: () -> JsWebViewBinding<WebView>,
+    releaseWebView: (JsWebViewBinding<WebView>) -> Unit,
 ): JsWebViewContext =
-    JsWebViewContext(
-        createWebView = { contextId ->
-            createJsWebView(webView, contextId, disposeWebView)
-        },
-    )
+    JsWebViewContext(createAdapter = { creation ->
+        creation.attachOnWebViewThread(acquireWebView, releaseWebView, ::AndroidJsWebView)
+    })

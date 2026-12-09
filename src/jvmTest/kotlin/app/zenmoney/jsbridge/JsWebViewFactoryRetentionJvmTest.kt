@@ -1,6 +1,7 @@
 package app.zenmoney.jsbridge
 
-import app.zenmoney.jsbridge.webview.JsWebView
+import app.zenmoney.jsbridge.webview.TestJsWebView
+import app.zenmoney.jsbridge.webview.testJsWebViewContext
 import java.lang.ref.WeakReference
 import kotlin.test.Test
 import kotlin.test.assertNotNull
@@ -31,7 +32,7 @@ class JsWebViewFactoryRetentionJvmTest {
         val captured = ByteArray(1024)
         val reference = WeakReference(captured)
         val context =
-            JsWebViewContext {
+            testJsWebViewContext {
                 check(captured[0] == 0.toByte())
                 FactoryWebView()
             }
@@ -51,16 +52,12 @@ class JsWebViewFactoryRetentionJvmTest {
         assertNull(reference.get(), "The context must release values captured only by its factory")
     }
 
-    private class FactoryWebView : JsWebView {
-        override var onMessage: (String) -> Unit = {}
-
+    private class FactoryWebView : TestJsWebView() {
         override fun evaluateJavaScript(script: String) {
             requestIdRegex.find(script)?.let { match ->
                 onMessage("""["r",${match.groupValues[1]},["u"]]""")
             }
         }
-
-        override fun close() {}
     }
 
     private companion object {

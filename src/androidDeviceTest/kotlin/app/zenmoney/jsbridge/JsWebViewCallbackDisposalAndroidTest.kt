@@ -29,7 +29,8 @@ class JsWebViewCallbackDisposalAndroidTest {
     ) = runBlocking {
         lateinit var webView: WebView
         onMain { webView = WebView(ApplicationProvider.getApplicationContext<Context>()) }
-        val context = JsWebViewContext(webView, disposeWebView = {})
+        val binding = JsWebViewBinding(webView)
+        val context = JsWebViewContext(acquireWebView = { binding }, releaseWebView = {})
         val eventLoop = JsEventLoop(coroutineContext)
         var nativeCalls = 0
         try {

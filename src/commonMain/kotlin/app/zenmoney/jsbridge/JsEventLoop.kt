@@ -294,8 +294,11 @@ class JsEventLoop(
         queuedCallbacks.trySend(Unit)
     }
 
-    internal fun dispatch(block: () -> Unit) {
-        if (dispatcher.isDispatchNeeded(coroutineContext)) {
+    internal fun dispatch(
+        force: Boolean = false,
+        block: () -> Unit,
+    ) {
+        if (force || dispatcher.isDispatchNeeded(coroutineContext)) {
             dispatcher.dispatch(coroutineContext) { block() }
         } else {
             block()

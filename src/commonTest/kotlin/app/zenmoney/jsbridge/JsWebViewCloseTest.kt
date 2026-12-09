@@ -1,8 +1,13 @@
 package app.zenmoney.jsbridge
 
 import app.zenmoney.jsbridge.webview.JsWebView
+import app.zenmoney.jsbridge.webview.JsWebViewEvaluationEvent
+import app.zenmoney.jsbridge.webview.TestJsWebView
+import app.zenmoney.jsbridge.webview.testJsWebViewContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -12,6 +17,33 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class JsWebViewCloseTest {
+    @Test
+    fun failedAttachmentReportsReleaseFailureThroughCloseAsync() {
+        val attachFailure = IllegalStateException("Attachment failed")
+        val releaseFailure = IllegalStateException("Release failed")
+        var releases = 0
+        val context =
+            JsWebViewContext(createAdapter = { creation ->
+                creation.attachOnWebViewThread(
+                    acquireWebView = { JsWebViewBinding(Unit) },
+                    releaseWebView = {
+                        releases++
+                        throw releaseFailure
+                    },
+                    createAdapter = { _, _, _ -> throw attachFailure },
+                )
+            })
+
+        assertSame(attachFailure, assertFailsWith<IllegalStateException> { context.evaluateScript("42") })
+        assertSame(releaseFailure, attachFailure.suppressedExceptions.single())
+        val close = context.closeAsync()
+        assertTrue(close.isCompleted)
+        var cleanupFailure: Throwable? = null
+        close.invokeOnCompletion { cleanupFailure = it }
+        assertSame(releaseFailure, cleanupFailure)
+        assertEquals(1, releases)
+    }
+
     @Test
     fun closeAsyncWaitsForNativeCleanupAfterCloseAndSurvivesWaiterCancellation() {
         val webView = DeferredCloseWebView()
@@ -54,6 +86,29 @@ class JsWebViewCloseTest {
         context.invokeOnClose { causes += it }
         assertEquals(listOf<Throwable?>(null, null), causes)
     }
+
+    @Test
+    fun idleRendererTerminationRetainsDeferredCleanupFailure() =
+        runTest {
+            val webView = DeferredCloseWebView()
+            val renderer = webView.rendererTermination
+            val eventLoop = JsEventLoop(coroutineContext)
+            try {
+                testJsWebViewContext { webView }.use { context ->
+                    context.evaluateScript("42").close()
+                    context.core.eventLoop = eventLoop
+                    val failure = IllegalStateException("Renderer terminated")
+                    val cleanupFailure = IllegalStateException("Native cleanup failed")
+                    renderer.notifyTerminated(failure)
+                    assertTrue(context.isClosed)
+                    testScheduler.runCurrent()
+                    webView.cleanup.completeExceptionally(cleanupFailure)
+                    assertSame(cleanupFailure, failure.suppressedExceptions.single())
+                }
+            } finally {
+                eventLoop.cancel()
+            }
+        }
 
     @Test
     fun deferredCleanupFailureIsSuppressedOnTheOriginalRequestFailure() {
@@ -123,18 +178,72 @@ class JsWebViewCloseTest {
         assertSame(cleanupFailure, handlerFailure.suppressedExceptions.single())
     }
 
+    @Test
+    fun closingBeforeDispatchedCreationStartsSkipsTheFactory() {
+        lateinit var context: JsWebViewContext
+        var created = false
+        context =
+            JsWebViewContext(createAdapter = { creation ->
+                assertTrue(context.closeAsync().isCompleted)
+                creation.create {
+                    created = true
+                    DeferredCloseWebView()
+                }
+            })
+
+        assertFailsWith<IllegalStateException> { context.evaluateScript("42") }
+        assertFalse(created)
+    }
+
+    @Test
+    fun closingDuringCreationWaitsForTheReturnedWebViewToClose() {
+        val webView = DeferredCloseWebView()
+        lateinit var context: JsWebViewContext
+        lateinit var completion: Job
+        context =
+            testJsWebViewContext {
+                completion = context.closeAsync()
+                webView
+            }
+
+        assertFailsWith<IllegalStateException> { context.evaluateScript("42") }
+        assertEquals(1, webView.closeCalls)
+        assertFalse(completion.isCompleted)
+        webView.cleanup.complete(Unit)
+        assertTrue(completion.isCompleted)
+        assertFalse(completion.isCancelled)
+    }
+
+    @Test
+    fun closingDuringCreationCompletesWhenTheFactoryThrows() {
+        lateinit var context: JsWebViewContext
+        lateinit var completion: Job
+        var closeWasPending = false
+        context =
+            testJsWebViewContext {
+                completion = context.closeAsync()
+                closeWasPending = !completion.isCompleted
+                error("Cannot create WebView")
+            }
+
+        assertFailsWith<IllegalStateException> { context.evaluateScript("42") }
+        assertTrue(closeWasPending)
+        assertTrue(completion.isCompleted)
+        assertFalse(completion.isCancelled)
+    }
+
     private fun initializedContext(webView: JsWebView): JsWebViewContext =
-        JsWebViewContext(webView).also { it.evaluateScript("42").close() }
+        testJsWebViewContext { webView }.also { it.evaluateScript("42").close() }
 }
 
-private class DeferredCloseWebView : JsWebView {
-    override var onMessage: (String) -> Unit = {}
+private class DeferredCloseWebView : TestJsWebView() {
     val cleanup = CompletableDeferred<Unit>()
     var requestFailure: Throwable? = null
     var closeCalls = 0
         private set
 
-    override fun initializeRuntime() = Unit
+    override fun initializeRuntime(onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit) =
+        onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
 
     override fun evaluateJavaScript(script: String) {
         val requestId = checkNotNull(Regex(""",(\d+)\);$""").find(script)).groupValues[1]
@@ -143,16 +252,17 @@ private class DeferredCloseWebView : JsWebView {
 
     override fun evaluateJavaScript(
         script: String,
+        onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
         onFailure: (Throwable) -> Unit,
     ) {
         val failure = requestFailure
         if (failure == null) evaluateJavaScript(script) else onFailure(failure)
     }
 
-    override fun disposeAndClose(): Deferred<Unit> {
+    override fun closeAsync(): Deferred<Unit> {
         closeCalls++
         return cleanup
     }
 
-    override fun close() = error("Use disposeAndClose")
+    override fun close() = error("Use closeAsync")
 }
