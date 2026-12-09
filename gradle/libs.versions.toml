@@ -2,7 +2,7 @@
 android-compileSdk = "37"
 android-minSdk = "24"
 
-kotlin = "2.4.20"
+kotlin = "2.5.0"
 agp = "9.4.0"
 ktlint-tool = "1.8.0"
 ktlint-gradle = "14.2.0"

@@ -129,6 +129,7 @@ internal class AppleJsWebView(
         }
     }
 
+    @OptIn(ExperimentalForeignApi::class)
     fun receiveMessage(message: WKScriptMessage) {
         // Capture completed results before a later WK navigation callback closes the context.
         // Native function and Promise callbacks dispatch onto their event loop in the protocol handler.
