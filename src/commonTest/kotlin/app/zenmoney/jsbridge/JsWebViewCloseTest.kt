@@ -65,6 +65,32 @@ class JsWebViewCloseTest {
     }
 
     @Test
+    fun scopeFailureStillWaitsForNativeCleanupAndRetainsBothErrors() {
+        val webView = DeferredCloseWebView()
+        val context = initializedContext(webView)
+        val scopeFailure = IllegalStateException("Scope cleanup failed")
+        object : JsScope(context) {
+            override fun close() {
+                super.close()
+                throw scopeFailure
+            }
+        }
+
+        assertSame(scopeFailure, assertFailsWith<IllegalStateException> { context.close() })
+        val completion = context.closeAsync()
+        assertFalse(completion.isCompleted)
+        var reported: Throwable? = null
+        completion.invokeOnCompletion { reported = it }
+        val releaseFailure = IllegalStateException("Native cleanup failed")
+        webView.cleanup.completeExceptionally(releaseFailure)
+
+        assertTrue(completion.isCompleted)
+        assertSame(scopeFailure, reported)
+        assertSame(releaseFailure, scopeFailure.suppressedExceptions.single())
+        assertEquals(1, webView.closeCalls)
+    }
+
+    @Test
     fun closeAsyncReportsDeferredCleanupFailure() {
         val webView = DeferredCloseWebView()
         val context = initializedContext(webView)

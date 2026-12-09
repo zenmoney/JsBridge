@@ -666,39 +666,31 @@ internal class JsContextCore(
         }
 
         var failure = closeHandlerFailure.load()
-        var runtimeCleanup: Deferred<Unit>? = null
-        try {
-            _valueReferences?.close()
-            _valueReferences = null
-            eventLoop?.detachFrom(context)
-            scopeValuesPool = null
-            _scope.also { _scope = null }?.close()
-            eventLoop = null
-            tag = null
-            tagReader = null
-            tagSetter = null
-            plainValueFrame = null
-            runtimeCleanup = closeRuntime()
-        } catch (e: Throwable) {
-            if (failure == null) {
-                failure = e
-            } else {
-                failure.addSuppressed(e)
+
+        fun recordFailure(error: Throwable) {
+            val first = failure
+            if (first == null) {
+                failure = error
+            } else if (first !== error) {
+                first.addSuppressed(error)
             }
         }
 
-        val cleanup = runtimeCleanup
+        runCatching { _valueReferences?.close() }.onFailure(::recordFailure)
+        _valueReferences = null
+        runCatching { eventLoop?.detachFrom(context) }.onFailure(::recordFailure)
+        scopeValuesPool = null
+        runCatching { _scope.also { _scope = null }?.close() }.onFailure(::recordFailure)
+        eventLoop = null
+        tag = null
+        tagReader = null
+        tagSetter = null
+        plainValueFrame = null
+
+        val cleanup = runCatching(closeRuntime).onFailure(::recordFailure).getOrNull()
         if (cleanup != null && cleanup.isCompleted) {
             // Preserve synchronous close failures when native cleanup has already finished.
-            try {
-                cleanup.getCompleted()
-            } catch (error: Throwable) {
-                if (failure == null) {
-                    failure = error
-                } else if (failure !== error) {
-                    failure.addSuppressed(error)
-                }
-            }
+            runCatching { cleanup.getCompleted() }.onFailure(::recordFailure)
             completeClose(failure)
         } else if (cleanup != null) {
             val previousFailure = failure

@@ -123,6 +123,28 @@ class JsAppleWebViewRequestFailureTest {
         assertDeferredClose(IllegalArgumentException("Native disposal failed")) { it.closeAsync() }
 
     @Test
+    fun throwingScopeStillReleasesTheAcquiredBindingOnce() {
+        onMain {
+            val webView = WKWebView(CGRectMake(0.0, 0.0, 0.0, 0.0), WKWebViewConfiguration())
+            val binding = JsWebViewBinding(webView)
+            var releases = 0
+            val context = JsWebViewContext(acquireWebView = { binding }, releaseWebView = { releases++ })
+            context.evaluateScript("42").close()
+            object : JsScope(context) {
+                override fun close() {
+                    super.close()
+                    error("Scope cleanup failed")
+                }
+            }
+
+            assertEquals("Scope cleanup failed", assertFailsWith<IllegalStateException> { context.close() }.message)
+            assertTrue(context.closeAsync().isCancelled)
+            context.close()
+            assertEquals(1, releases)
+        }
+    }
+
+    @Test
     fun closeOnMainCompletesNativeCleanupBeforeReturning() {
         onMain {
             val webView = WKWebView(CGRectMake(0.0, 0.0, 0.0, 0.0), WKWebViewConfiguration())
