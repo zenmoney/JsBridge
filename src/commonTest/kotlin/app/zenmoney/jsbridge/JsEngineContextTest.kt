@@ -1,8 +1,11 @@
 package app.zenmoney.jsbridge
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
@@ -17,6 +20,43 @@ import kotlin.test.assertTrue
 
 class JsEngineContextTest : JsContextTest() {
     override fun createContext(): JsContext = JsContext()
+
+    @Test
+    fun closingAfterResolveDoesNotReturnAClosedValue() = assertCloseAfterResolve("42", null)
+
+    @Test
+    fun closingAfterResolvePreservesFailureBeforeReadingThen() = assertCloseAfterResolve("{}", IllegalStateException("Engine failed"))
+
+    @Test
+    fun closingAfterWaiterCompletesPreservesFailure() = assertCloseAfterResolve("42", IllegalStateException("Engine failed"), queued = true)
+
+    private fun assertCloseAfterResolve(
+        value: String,
+        failure: Throwable?,
+        queued: Boolean = false,
+    ) = runTest {
+        val loop = JsEventLoop(coroutineContext).apply { attachTo(context) }
+        try {
+            val promise = context.evaluateScript("new Promise(resolve => { globalThis.finish = resolve })")
+            val waiting = async(start = CoroutineStart.UNDISPATCHED) { runCatching { promise.awaitEscaped() } }
+            context.evaluateScript("finish($value)").close()
+
+            fun closeContext() {
+                if (failure == null) context.close() else context.core.closeWithCause(failure)
+            }
+
+            // Close either before the waiter resumes or between its completion and the caller's resumption.
+            if (queued) launch { closeContext() } else closeContext()
+            val error = waiting.await().exceptionOrNull()
+            if (failure == null) {
+                assertEquals(context.id, assertIs<JsContextClosedException>(error).contextId)
+            } else {
+                assertSame(failure, error)
+            }
+        } finally {
+            loop.cancel()
+        }
+    }
 
     @Test
     fun runtimeCloseFailureReachesTheCallerWhenThereAreNoNativeCalls() {
@@ -64,6 +104,109 @@ class JsEngineContextTest : JsContextTest() {
             assertIs<JsArray>(eval("[]"))
         }
     }
+
+    @Test
+    fun delayedExecutorStartsTheProducerOnlyOnce() =
+        runTestWithEventLoop {
+            jsScoped(context) {
+                eval(
+                    """
+                    (() => {
+                        const construct = Reflect.construct;
+                        Reflect.construct = function (target, [executor], newTarget) {
+                            Reflect.construct = construct;
+                            return construct(target, [(resolve, reject) => {
+                                globalThis.deliverExecutor = () => executor(resolve, reject);
+                            }], newTarget);
+                        };
+                    })();
+                    """.trimIndent(),
+                )
+                var starts = 0
+                val promise =
+                    JsPromise(start = CoroutineStart.UNDISPATCHED) {
+                        starts++
+                        JsNumber(42)
+                    }
+                assertEquals(0, starts)
+                eval("deliverExecutor(); deliverExecutor()")
+                assertEquals(1, starts)
+                assertEquals(42, promise.await().int)
+            }
+        }
+
+    @OptIn(DelicateCoroutinesApi::class)
+    @Test
+    fun constructorFailureAfterExecutorEntryCancelsTheProducer() =
+        runTestWithEventLoop {
+            jsScoped(context) {
+                for (start in listOf(CoroutineStart.DEFAULT, CoroutineStart.ATOMIC)) {
+                    eval(
+                        """
+                        (() => {
+                            const construct = Reflect.construct;
+                            Reflect.construct = function (target, args, newTarget) {
+                                Reflect.construct = construct;
+                                construct(target, args, newTarget);
+                                throw new Error("constructor failed");
+                            };
+                        })();
+                        """.trimIndent(),
+                    )
+                    var started = false
+                    val failure =
+                        assertFailsWith<JsException> {
+                            JsPromise(start) {
+                                started = true
+                                JsNumber(1)
+                            }
+                        }
+                    assertEquals("constructor failed", failure.message)
+                    assertEquals(42, JsPromise { JsNumber(42) }.await().int)
+                    assertFalse(started, "Unexpected start with $start")
+                }
+            }
+        }
+
+    @Test
+    fun rejectionBeforeExecutorEntryDoesNotLeaveTheLoopWaiting() =
+        runTest {
+            val loop = JsEventLoop(coroutineContext).apply { attachTo(context) }
+            try {
+                withTimeout(1_000) {
+                    jsScoped(context) {
+                        var started = false
+                        for (start in CoroutineStart.entries - CoroutineStart.LAZY) {
+                            eval(
+                                """
+                                (() => {
+                                    const construct = Reflect.construct;
+                                    Reflect.construct = function (target, args, newTarget) {
+                                        Reflect.construct = construct;
+                                        const executor = new Proxy(args[0], {
+                                            apply() { throw new Error("executor hook failed"); }
+                                        });
+                                        return construct(target, [executor], newTarget);
+                                    };
+                                })();
+                                """.trimIndent(),
+                            )
+                            val promise =
+                                JsPromise(start) {
+                                    started = true
+                                    JsNumber(1)
+                                }
+                            assertEquals("executor hook failed", assertFailsWith<JsException> { promise.await() }.message)
+                        }
+                        assertFalse(started)
+                        assertEquals(42, JsPromise { JsNumber(42) }.await().int)
+                    }
+                    loop.runAndComplete()
+                }
+            } finally {
+                loop.cancel()
+            }
+        }
 
     @Test
     fun queuedCallbacksDoNotReenterRegistrationWithEagerDispatcher() =

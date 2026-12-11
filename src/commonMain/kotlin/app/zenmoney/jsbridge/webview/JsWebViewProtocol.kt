@@ -42,7 +42,7 @@ internal enum class JsWebViewProtocolCode(
     CALLBACK_RESULT("r"),
     CALLBACK_ERROR("e"),
     CALLBACK_FUNCTION("f"),
-    CALLBACK_PROMISE_EXECUTOR("p"),
+    CALLBACK_PROMISE_CREATED("p"),
     CALLBACK_DEALLOCATE("d"),
     CALLBACK_SCRIPT_WRAPPED("x"),
     ;
@@ -152,11 +152,7 @@ internal value class JsWebViewMessage private constructor(
         fun CreateFunction(callbackId: Int): JsWebViewMessage = message(JsWebViewProtocolCode.COMMAND_CREATE_FUNCTION, ",$callbackId")
 
         @Suppress("FunctionName")
-        fun CreatePromise(executorCallbackId: Int): JsWebViewMessage =
-            message(
-                JsWebViewProtocolCode.COMMAND_CREATE_PROMISE,
-                ",$executorCallbackId",
-            )
+        fun CreatePromise(): JsWebViewMessage = message(JsWebViewProtocolCode.COMMAND_CREATE_PROMISE)
 
         @Suppress("FunctionName")
         fun GetObjectValue(
@@ -301,10 +297,18 @@ internal value class JsWebViewProtocolHandle private constructor(
     }
 }
 
+internal sealed interface JsWebViewReply
+
+internal class JsWebViewPromiseReply(
+    val resolve: JsWebViewProtocolValue,
+    val reject: JsWebViewProtocolValue,
+    val promise: JsWebViewProtocolValue,
+) : JsWebViewReply
+
 @JvmInline
 internal value class JsWebViewProtocolValue private constructor(
     val value: String,
-) {
+) : JsWebViewReply {
     val type: JsWebViewProtocolValueType
         get() = value.readProtocolValueType()
 
@@ -402,7 +406,7 @@ internal class JsWebViewMessageHandler(
 
         fun onSuccess(
             requestId: Int,
-            result: JsWebViewProtocolValue,
+            result: JsWebViewReply,
         )
 
         fun onFailure(
@@ -415,12 +419,6 @@ internal class JsWebViewMessageHandler(
             callbackId: Int,
             thiz: JsWebViewProtocolValue,
             args: List<JsWebViewProtocolValue>,
-        )
-
-        fun onPromiseExecutor(
-            executorCallbackId: Int,
-            resolve: JsWebViewProtocolValue,
-            reject: JsWebViewProtocolValue,
         )
 
         fun onDeallocate(handle: Int)
@@ -495,10 +493,9 @@ internal class JsWebViewMessageHandler(
                 listener.onFunction(jsCallbackId, callbackId, thiz, args)
             }
 
-            JsWebViewProtocolCode.CALLBACK_PROMISE_EXECUTOR -> {
-                val executorCallback = message.decodePackedProtocolInt(index)
-                val executorCallbackId = executorCallback.decodedProtocolInt()
-                index = message.expectJsonChar(executorCallback.decodedProtocolIndex(), ',')
+            JsWebViewProtocolCode.CALLBACK_PROMISE_CREATED -> {
+                val request = message.decodePackedProtocolInt(index)
+                index = message.expectJsonChar(request.decodedProtocolIndex(), ',')
 
                 val resolveStart = message.skipJsonWhitespace(index)
                 index = message.decodeProtocolValueEnd(resolveStart)
@@ -508,8 +505,9 @@ internal class JsWebViewMessageHandler(
                 val rejectStart = message.skipJsonWhitespace(index)
                 index = message.decodeProtocolValueEnd(rejectStart)
                 val reject = JsWebViewProtocolValue.fromEncoded(message.substring(rejectStart, index))
-                message.expectProtocolMessageEnd(index)
-                listener.onPromiseExecutor(executorCallbackId, resolve, reject)
+                index = message.expectJsonChar(index, ',')
+                val promise = message.readCallbackValue(message.skipJsonWhitespace(index))
+                listener.onSuccess(request.decodedProtocolInt(), JsWebViewPromiseReply(resolve, reject, promise))
             }
 
             JsWebViewProtocolCode.CALLBACK_RUNTIME_READY -> {
@@ -544,7 +542,7 @@ private fun String.decodePackedProtocolCallbackType(startIndex: Int): Long {
             JsWebViewProtocolCode.CALLBACK_RESULT.value[0] -> JsWebViewProtocolCode.CALLBACK_RESULT
             JsWebViewProtocolCode.CALLBACK_ERROR.value[0] -> JsWebViewProtocolCode.CALLBACK_ERROR
             JsWebViewProtocolCode.CALLBACK_FUNCTION.value[0] -> JsWebViewProtocolCode.CALLBACK_FUNCTION
-            JsWebViewProtocolCode.CALLBACK_PROMISE_EXECUTOR.value[0] -> JsWebViewProtocolCode.CALLBACK_PROMISE_EXECUTOR
+            JsWebViewProtocolCode.CALLBACK_PROMISE_CREATED.value[0] -> JsWebViewProtocolCode.CALLBACK_PROMISE_CREATED
             JsWebViewProtocolCode.CALLBACK_DEALLOCATE.value[0] -> JsWebViewProtocolCode.CALLBACK_DEALLOCATE
             JsWebViewProtocolCode.CALLBACK_SCRIPT_WRAPPED.value[0] -> JsWebViewProtocolCode.CALLBACK_SCRIPT_WRAPPED
             else -> throw IllegalArgumentException("Unknown JsWebView callback kind at ${index + 1}")
@@ -652,9 +650,7 @@ private fun buildJsWebViewRuntimeInstaller(): String =
         const refCountByHandle = new Map();
         const pendingJsCallbacks = new Map();
         const disposeCallbacks = new Set();
-        // Handles retained for native transfer while encoding a message. If encoding or post fails,
-        // their new native reference or restored strong entry must be rolled back.
-        // Any successful post removes its handles, including those prepared by an outer call.
+        // Roll back unposted handles unless a nested post published them.
         const unpublishedHandles = new Set();
         const contextClosedMessage = ${JsContextClosedException.MESSAGE.toJson()};
         let disposed = false;
@@ -766,7 +762,7 @@ private fun buildJsWebViewRuntimeInstaller(): String =
             throw new Error("Unknown JsWebView argument");
         }
 
-        function encode(value, handles) {
+        function encode(value, handles, type) {
             if (disposed) throw new Error(contextClosedMessage);
             const valueType = typeof value;
             if (value === null || valueType !== "object" && valueType !== "function") {
@@ -796,7 +792,8 @@ private fun buildJsWebViewRuntimeInstaller(): String =
             if (handle !== 0) handles.push(handle, state);
             // Keep re-exported values reachable until the native refcount batch arrives.
             objectByHandle.set(handle, value);
-            return '[${JS_WEB_VIEW_HANDLE_TAG.toJson()},' + encodeHandle(handle, typeOf(value)) + ']';
+            if (type === undefined) type = typeOf(value);
+            return '[${JS_WEB_VIEW_HANDLE_TAG.toJson()},' + encodeHandle(handle, type) + ']';
         }
 
         function typeOf(value) {
@@ -828,6 +825,25 @@ private fun buildJsWebViewRuntimeInstaller(): String =
             }
             result += "]";
             return result;
+        }
+
+        function promiseReply(requestId, handles) {
+            let resolve, reject;
+            let called = false;
+            const promise = new Promise((res, rej) => {
+                if (called) return;
+                called = true;
+                resolve = res;
+                reject = rej;
+            });
+            if (typeof resolve !== "function" || typeof reject !== "function") {
+                throw new TypeError("Promise constructor must provide resolve and reject synchronously");
+            }
+            if (!isPromise(promise)) throw new TypeError("Expected a Promise or thenable");
+            return '[${JsWebViewProtocolCode.CALLBACK_PROMISE_CREATED.toJson()},' + requestId + ',' +
+                encode(resolve, handles, ${JsWebViewProtocolHandleType.FUNCTION.code}) + ',' +
+                encode(reject, handles, ${JsWebViewProtocolHandleType.FUNCTION.code}) + ',' +
+                encode(promise, handles, ${JsWebViewProtocolHandleType.PROMISE.code}) + ']';
         }
 
         function runCommand (command, handles) {
@@ -893,23 +909,6 @@ private fun buildJsWebViewRuntimeInstaller(): String =
                             }
                         });
                     }, handles);
-                }
-
-                case ${JsWebViewProtocolCode.COMMAND_CREATE_PROMISE.toJson()}: {
-                    const executorCallbackId = command[1];
-                    return encode(new Promise((resolve, reject) => {
-                        const executorHandles = [];
-                        try {
-                            post(
-                                '[${JsWebViewProtocolCode.CALLBACK_PROMISE_EXECUTOR.toJson()},' +
-                                executorCallbackId + ',' + encode(resolve, executorHandles) + ',' + encode(reject, executorHandles) + ']'
-                            );
-                            commitHandles(executorHandles);
-                        } catch (error) {
-                            rollbackHandles(executorHandles);
-                            reject(error);
-                        }
-                    }), handles);
                 }
 
                 case ${JsWebViewProtocolCode.COMMAND_GET_OBJECT_VALUE.toJson()}: {
@@ -987,7 +986,11 @@ private fun buildJsWebViewRuntimeInstaller(): String =
                             post('[${JsWebViewProtocolCode.CALLBACK_SCRIPT_WRAPPED.toJson()},' + requestId + ',' + coreCodec.stringifyJson(script) + ']');
                             return;
                         }
-                        post('[${JsWebViewProtocolCode.CALLBACK_RESULT.toJson()},' + requestId + ',' + runCommand(message, handles) + ']');
+                        if (message[0] === ${JsWebViewProtocolCode.COMMAND_CREATE_PROMISE.toJson()}) {
+                            post(promiseReply(requestId, handles));
+                        } else {
+                            post('[${JsWebViewProtocolCode.CALLBACK_RESULT.toJson()},' + requestId + ',' + runCommand(message, handles) + ']');
+                        }
                         commitHandles(handles);
                     } catch (error) {
                         rollbackHandles(handles);

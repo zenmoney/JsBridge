@@ -632,10 +632,9 @@ class JsWebViewRequestFailureTest {
         runTest {
             val webView =
                 FailureReportingWebView { script, _ ->
-                    if (script.contains("""dispatch(["p",""")) {
+                    if (script.contains("""dispatch(["p"]""")) {
                         val requestId = checkNotNull(Regex(""",(\d+)\);$""").find(script)).groupValues[1]
-                        onMessage("""["p",0,["h",8589934594],["h",8589934595]]""")
-                        onMessage("""["r",$requestId,["h",12884901889]]""")
+                        onMessage("""["p",$requestId,["h",8589934594],["h",8589934595],["h",12884901889]]""")
                     }
                     // Leave the promise body's eval request unanswered to trigger a real timeout.
                 }

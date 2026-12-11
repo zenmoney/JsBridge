@@ -5,6 +5,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
@@ -103,6 +104,25 @@ class JsEventLoopCancellationTest {
                 assertTrue(eventLoop.coroutineContext[Job]!!.children.none())
                 withTimeout(1_000) {
                     eventLoop.runAndComplete()
+                }
+            }
+        }
+
+    @Test
+    fun cancellingLoopDoesNotRejectPendingPromise() =
+        runTest {
+            withEngineEventLoop { context, eventLoop ->
+                jsScoped(context) {
+                    val promise = JsPromise(start = CoroutineStart.UNDISPATCHED) { awaitCancellation() }
+                    evalBlockScoped(
+                        "globalThis.rejected = false; promise.catch(() => { globalThis.rejected = true; })",
+                        "promise" to promise,
+                    )
+
+                    eventLoop.cancel()
+                    eventLoop.run()
+
+                    assertFalse(eval("rejected").boolean)
                 }
             }
         }

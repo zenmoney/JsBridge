@@ -6,8 +6,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -260,6 +262,70 @@ abstract class JsContextTest {
                 eventLoop.cancel()
                 eventLoop.run()
             }
+        }
+
+    @Test
+    fun promiseCleanupSeesClosedScopeAfterClose() = assertPromiseCleanup(asyncClose = false)
+
+    @Test
+    fun promiseCleanupSeesClosedScopeAfterAsyncClose() = assertPromiseCleanup(asyncClose = true)
+
+    private fun assertPromiseCleanup(asyncClose: Boolean) =
+        runTest {
+            val loop = JsEventLoop(coroutineContext).apply { attachTo(context) }
+            val cleanup = CompletableDeferred<Unit>()
+            lateinit var producerScope: JsPromiseScope
+            lateinit var owned: JsValue
+            var closedInFinally = false
+            try {
+                jsScoped(context) {
+                    JsPromise {
+                        producerScope = this
+                        owned = JsObject()
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            if (asyncClose) withContext(NonCancellable) { cleanup.await() }
+                            closedInFinally = isClosed
+                        }
+                    }
+                }
+                testScheduler.runCurrent()
+                if (asyncClose) context.closeAsync().join() else context.close()
+                assertNull(producerScope._context)
+                assertNull(owned.core.scope)
+                cleanup.complete(Unit)
+                withTimeout(1_000) { loop.runAndComplete() }
+                assertTrue(closedInFinally)
+            } finally {
+                cleanup.complete(Unit)
+                loop.cancel()
+            }
+        }
+
+    @Test
+    fun closingContextAfterLoopCancellationPreservesAwaitFailure() = assertAwaitKeepsLoopFailure(null)
+
+    @Test
+    fun unrelatedContextFailureAfterLoopCancellationPreservesAwaitFailure() =
+        assertAwaitKeepsLoopFailure(IllegalStateException("Later context failure"))
+
+    private fun assertAwaitKeepsLoopFailure(closeCause: Throwable?) =
+        runTest {
+            val eventLoop = JsEventLoop(coroutineContext).apply { attachTo(context) }
+            val promise = context.evaluateScript("new Promise(() => {})")
+            val waiting =
+                async(start = CoroutineStart.UNDISPATCHED) {
+                    runCatching { promise.awaitEscaped() }
+                }
+            val failure = IllegalArgumentException("Loop failed")
+            eventLoop.cancel(failure)
+            // Close before the cancelled waiter gets a chance to resume.
+            if (closeCause == null) context.close() else context.core.closeWithCause(closeCause)
+
+            val cancellation = assertIs<CancellationException>(waiting.await().exceptionOrNull())
+            assertSame(failure, generateSequence<Throwable>(cancellation) { it.cause }.last())
+            assertSame(failure, assertFailsWith<IllegalArgumentException> { eventLoop.runAndComplete() })
         }
 
     @Test
@@ -1768,6 +1834,61 @@ abstract class JsContextTest {
             assertEquals("my error message", e.message)
             assertEquals(exception, e.cause)
             assertEquals(emptyMap(), e.data)
+        }
+
+    @Test
+    fun rejectsLazyPromiseBeforeAccessingEventLoop() {
+        jsScoped(context) {
+            assertFailsWith<IllegalArgumentException> {
+                JsPromise(start = CoroutineStart.LAZY) { error("Unexpected producer") }
+            }
+        }
+    }
+
+    @Test
+    fun promiseOwnsItsValuesUntilLaunchedChildrenFinish() =
+        runTestWithEventLoop {
+            jsScoped(context) {
+                val promise =
+                    JsPromise {
+                        val result = JsObject()
+                        launch { result["answer"] = JsNumber(42) }
+                        result
+                    }
+                val result = promise.await() as JsObject
+                assertEquals(42, result["answer"].int)
+            }
+        }
+
+    @Test
+    fun failingChildRejectsOnlyItsOwnPromise() =
+        runTestWithEventLoop {
+            jsScoped(context) {
+                val promise =
+                    JsPromise {
+                        launch { error("child failed") }
+                        JsNumber(1)
+                    }
+                val other = JsPromise { JsNumber(42) }
+                assertEquals("child failed", assertFailsWith<JsException> { promise.await() }.message)
+                assertEquals(42, other.await().int)
+            }
+        }
+
+    @Test
+    fun cancellingPromiseScopeRejectsOnlyItsOwnPromise() =
+        runTestWithEventLoop {
+            jsScoped(context) {
+                val promise =
+                    JsPromise {
+                        cancel("local cancellation")
+                        JsNumber(1)
+                    }
+                val other = JsPromise { JsNumber(42) }
+                val failure = assertFailsWith<JsException> { withTimeout(5_000) { promise.await() } }
+                assertEquals("local cancellation", failure.message)
+                assertEquals(42, other.await().int)
+            }
         }
 
     @Test

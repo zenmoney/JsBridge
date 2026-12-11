@@ -432,6 +432,33 @@ class JsWebViewRuntimeTest {
     }
 
     @Test
+    fun promiseCreationPublishesAllHandlesInOneReply() {
+        assertEquals(
+            "ok",
+            evaluateRuntime(
+                """
+                const bridge = $JS_WEB_VIEW_BRIDGE;
+                const { objectByHandle, refCountByHandle, unpublishedHandles } = __diagnostics;
+                const baseline = objectByHandle.size;
+                bridge.dispatch(["p"], 42);
+                check(messages.length === 1, "promise creation must post exactly one reply");
+                const [tag, request, resolve, reject, promise] = messages.pop();
+                check(tag === "p" && request === 42, "reply must identify the request");
+                const handles = [resolve, reject, promise].map(value => value[1] % 4294967296);
+                check(typeof objectByHandle.get(handles[0]) === "function", "missing resolve");
+                check(typeof objectByHandle.get(handles[1]) === "function", "missing reject");
+                check(objectByHandle.get(handles[2]) instanceof Promise, "missing promise");
+                check(unpublishedHandles.size === 0, "all handles must be published");
+                bridge.dispatch(["r*", [handles[0], -1, handles[1], -1, handles[2], -1]]);
+                check(objectByHandle.size === baseline && refCountByHandle.size === 0, "all handles must be releasable");
+                return "ok";
+                """.trimIndent(),
+                inspectHandles = true,
+            ),
+        )
+    }
+
+    @Test
     fun failedCallbackEncodingAndPostingRollBackPendingCallbacksAndHandles() {
         assertEquals(
             "ok",
@@ -481,6 +508,8 @@ class JsWebViewRuntimeTest {
                     __callback.call({}, {}, {}).catch(() => {});
                     checkClean();
                     try { bridge.dispatch(["w", "({})"], 4); } catch (_) {}
+                    checkClean();
+                    try { bridge.dispatch(["p"], 5); } catch (_) {}
                     checkClean();
                 } finally {
                     postFailure = false;

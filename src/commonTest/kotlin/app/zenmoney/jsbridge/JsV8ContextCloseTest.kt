@@ -1,5 +1,6 @@
 package app.zenmoney.jsbridge
 
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -16,7 +17,7 @@ abstract class JsV8ContextCloseTest {
     protected abstract fun isRuntimeClosed(context: JsEngineContext): Boolean
 
     @Test
-    fun closingInsidePromiseExecutorWaitsForConstructorReturn() =
+    fun closingInsideUndispatchedPromiseWaitsForConstructorReturn() =
         runTest {
             JsEngineContext().use { engine ->
                 val loop = JsEventLoop(coroutineContext).apply { attachTo(engine) }
@@ -28,11 +29,12 @@ abstract class JsV8ContextCloseTest {
                     val failure =
                         assertFailsWith<JsContextClosedException> {
                             jsScoped(engine) {
-                                JsPromise { _, _ ->
+                                JsPromise(CoroutineStart.UNDISPATCHED) {
                                     val result = JsNumber(42)
                                     engine.close()
                                     closedInside = notified && _context == null && result.core.scope == null && engine.eventLoop == null
                                     releasedInside = isRuntimeClosed(engine)
+                                    result
                                 }
                             }
                         }

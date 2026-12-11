@@ -181,6 +181,15 @@ expect class JsEngineContext : JsContext {
     ): JsValue
 }
 
+internal inline fun JsEngineContext.createPromise(
+    noinline executor: JsScope.(resolve: JsFunction, reject: JsFunction) -> Unit,
+    construct: (JsFunction) -> JsPromise,
+): JsPromise =
+    createFunction {
+        executor(this, it[0] as JsFunction, it[1] as JsFunction)
+        UNDEFINED
+    }.use(construct)
+
 @Suppress("FunctionName")
 fun JsContext(): JsEngineContext = JsEngineContext()
 
@@ -445,6 +454,11 @@ internal class JsContextCore(
         if (isClosed) throw closeCause ?: JsContextClosedException(id)
     }
 
+    fun requireEventLoop(): JsEventLoop {
+        checkOpen()
+        return checkNotNull(eventLoop) { "JsContext has no event loop attached" }
+    }
+
     // A native call can re-enter JS or close the context. Never publish a result after close.
     inline fun <T> withNativeCall(block: () -> T): T {
         checkOpen()
@@ -472,6 +486,8 @@ internal class JsContextCore(
         afterNativeCallsAction = { completion.completeWith(runCatching(action)) }
         return completion
     }
+
+    fun isClosedWithCause(cause: Throwable): Boolean = isClosed && closeCause === cause
 
     fun isCloseOrDetachException(error: Throwable): Boolean {
         if (error is JsContextClosedException) return error.contextId == id

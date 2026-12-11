@@ -12,14 +12,20 @@ import app.zenmoney.jsbridge.webview.JsWebViewEvaluationDiagnostics
 import app.zenmoney.jsbridge.webview.JsWebViewEvaluationEvent
 import app.zenmoney.jsbridge.webview.JsWebViewMessage
 import app.zenmoney.jsbridge.webview.JsWebViewMessageHandler
+import app.zenmoney.jsbridge.webview.JsWebViewPromiseReply
 import app.zenmoney.jsbridge.webview.JsWebViewProtocolHandleType
 import app.zenmoney.jsbridge.webview.JsWebViewProtocolValue
 import app.zenmoney.jsbridge.webview.JsWebViewProtocolValueType
+import app.zenmoney.jsbridge.webview.JsWebViewReply
 import app.zenmoney.jsbridge.webview.JsWebViewRequestDiagnostics
 import app.zenmoney.jsbridge.webview.createJsWebView
 import co.touchlab.stately.concurrency.Lock
 import co.touchlab.stately.concurrency.withLock
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.concurrent.Volatile
 import kotlin.time.TimeSource
@@ -30,10 +36,10 @@ private class JsWebViewThrownError(
 
 private const val NATIVE_EXCEPTION_TAG = "app.zenmoney.jsbridge.nativeException"
 
-private typealias JsWebViewRequestCompletion = (result: Result<JsWebViewProtocolValue>, nativeFailure: Boolean) -> Unit
+private typealias JsWebViewRequestCompletion = (result: Result<JsWebViewReply>, nativeFailure: Boolean) -> Unit
 
 private class JsWebViewPendingRequest(
-    val request: JsWebViewBlockingRequest<JsWebViewProtocolValue>,
+    val request: JsWebViewBlockingRequest<JsWebViewReply>,
     val complete: JsWebViewRequestCompletion,
 ) {
     // Only the first wrapping reply may schedule execution or supersede a preparation failure.
@@ -92,7 +98,7 @@ class JsWebViewContext internal constructor(
 
                 override fun onSuccess(
                     requestId: Int,
-                    result: JsWebViewProtocolValue,
+                    result: JsWebViewReply,
                 ) {
                     completeRequest(
                         requestId,
@@ -122,20 +128,6 @@ class JsWebViewContext internal constructor(
                             callbackId = callbackId,
                             thiz = thiz,
                             args = args,
-                        )
-                    }
-                }
-
-                override fun onPromiseExecutor(
-                    executorCallbackId: Int,
-                    resolve: JsWebViewProtocolValue,
-                    reject: JsWebViewProtocolValue,
-                ) {
-                    dispatchWebViewNativeCallback {
-                        invokeWebViewPromiseExecutor(
-                            callbackId = executorCallbackId,
-                            resolve = resolve,
-                            reject = reject,
                         )
                     }
                 }
@@ -183,7 +175,6 @@ class JsWebViewContext internal constructor(
     private val tagsByHandle = mutableIntObjectMapOf<MutableMap<String, Any>>()
     private val functionCallbackIds = mutableIntIntMapOf()
     private val functionByCallbackId = mutableIntObjectMapOf<JsFunctionScope.(args: List<JsValue>) -> JsValue>()
-    private val promiseExecutorByCallbackId = mutableIntObjectMapOf<JsScope.(resolve: JsFunction, reject: JsFunction) -> Unit>()
 
     override val globalThis: JsObject =
         createWebViewObject(0, JsWebViewProtocolHandleType.OBJECT)
@@ -337,16 +328,25 @@ class JsWebViewContext internal constructor(
 
     override fun createObject(): JsObject = evaluateScript("({})") as JsObject
 
+    @OptIn(DelicateCoroutinesApi::class)
     override fun createPromise(executor: JsScope.(resolve: JsFunction, reject: JsFunction) -> Unit): JsPromise {
-        val callbackId = registerPromiseExecutor(executor)
-        return try {
-            executeWebViewMessageBlockingAndDecode(
-                JsWebViewMessage.CreatePromise(callbackId),
-                "createPromise",
-            ) as JsPromise
-        } catch (e: Throwable) {
-            promiseExecutorByCallbackId.remove(callbackId)
-            throw e
+        core.requireEventLoop()
+        return executeWebViewMessageBlocking(JsWebViewMessage.CreatePromise(), "createPromise") { reply: JsWebViewPromiseReply ->
+            // Adopt all three handles on the owner thread before validating their types.
+            jsScoped(this) {
+                val promise = createWebViewValue(reply.promise).autoClose()
+                val resolve = createWebViewValue(reply.resolve).autoClose()
+                val reject = createWebViewValue(reply.reject).autoClose()
+                check(promise is JsPromise) { "Expected a WebView promise" }
+                check(reject is JsFunction) { "Expected a WebView promise reject function" }
+                // Even a cancelled dispatch must release the exported callbacks on the owner thread.
+                resolve.escape()
+                reject.escape()
+                dispatchWebViewNativeCallback(start = CoroutineStart.ATOMIC) {
+                    invokeWebViewPromiseExecutor(executor, resolve, reject)
+                }
+                promise.escape()
+            }
         }
     }
 
@@ -406,7 +406,6 @@ class JsWebViewContext internal constructor(
         pendingRequestsLock.withLock { createAdapter = null }
         core.close {
             functionByCallbackId.clear()
-            promiseExecutorByCallbackId.clear()
             functionCallbackIds.clear()
             tagsByHandle.clear()
             refCounts.clear()
@@ -525,19 +524,16 @@ class JsWebViewContext internal constructor(
         }
     }
 
-    private fun invokeWebViewPromiseExecutor(
-        callbackId: Int,
-        resolve: JsWebViewProtocolValue,
-        reject: JsWebViewProtocolValue,
+    private fun CoroutineScope.invokeWebViewPromiseExecutor(
+        executor: JsScope.(resolve: JsFunction, reject: JsFunction) -> Unit,
+        resolve: JsValue,
+        reject: JsFunction,
     ) {
-        val executor = promiseExecutorByCallbackId.remove(callbackId) ?: error("Unknown WebView promise executor $callbackId")
-        jsScoped(this) {
-            val reject = createWebViewValue(reject).autoClose() as JsFunction
+        jsScoped(this@JsWebViewContext) {
+            autoClose(resolve)
+            autoClose(reject)
             try {
-                executor(
-                    createWebViewValue(resolve).autoClose() as JsFunction,
-                    reject,
-                )
+                if (isActive) executor(resolve as JsFunction, reject)
             } catch (e: Throwable) {
                 val error =
                     if (e is JsWebViewThrownError) {
@@ -551,7 +547,11 @@ class JsWebViewContext internal constructor(
     }
 
     internal fun readWebViewUint8Array(handle: Int): ByteArray =
-        executeWebViewMessageBlocking(JsWebViewMessage.ReadUint8Array(handle), "readUint8Array") { it.decodeUint8Array() }
+        executeWebViewMessageBlocking(
+            JsWebViewMessage.ReadUint8Array(handle),
+            "readUint8Array",
+            decode = JsWebViewProtocolValue::decodeUint8Array,
+        )
 
     internal fun executeWebViewMessageBlockingAndDecode(
         message: JsWebViewMessage,
@@ -559,20 +559,45 @@ class JsWebViewContext internal constructor(
         scriptChars: Int? = null,
     ): JsValue = executeWebViewMessageBlocking(message, operation, scriptChars, ::createWebViewValue)
 
-    private inline fun <T> executeWebViewMessageBlocking(
+    private inline fun <reified R : JsWebViewReply, T> executeWebViewMessageBlocking(
         message: JsWebViewMessage,
         operation: String,
         scriptChars: Int? = null,
-        decode: (JsWebViewProtocolValue) -> T,
+        decode: (R) -> T,
     ): T {
         blockingCallDepth++
         try {
-            return decode(awaitWebViewReply(message, operation, scriptChars))
+            val reply = awaitWebViewReply(message, operation, scriptChars)
+            if (reply !is R) unexpectedReply(operation, reply)
+            return decode(reply)
         } catch (e: JsWebViewThrownError) {
             throw createWebViewValue(e.error).use { createException(it) }
         } finally {
             blockingCallDepth--
         }
+    }
+
+    private fun unexpectedReply(
+        operation: String,
+        reply: JsWebViewReply,
+    ): Nothing {
+        // Even a reply of the wrong kind transfers ownership of its handles.
+        fun release(value: JsWebViewProtocolValue) {
+            if (value.type == JsWebViewProtocolValueType.HANDLE) createWebViewValue(value).close()
+        }
+
+        when (reply) {
+            is JsWebViewProtocolValue -> {
+                release(reply)
+            }
+
+            is JsWebViewPromiseReply -> {
+                release(reply.resolve)
+                release(reply.reject)
+                release(reply.promise)
+            }
+        }
+        error("Unexpected WebView reply for $operation")
     }
 
     internal fun decodeExpressionValue(
@@ -595,10 +620,10 @@ class JsWebViewContext internal constructor(
         message: JsWebViewMessage,
         operation: String,
         scriptChars: Int?,
-    ): JsWebViewProtocolValue {
+    ): JsWebViewReply {
         drainDeallocatedHandles()
         val diagnostics = JsWebViewRequestDiagnostics(this.id, operation, runtimeDiagnostics, timeSource)
-        val request = JsWebViewBlockingRequest<JsWebViewProtocolValue>(diagnostics)
+        val request = JsWebViewBlockingRequest<JsWebViewReply>(diagnostics)
         var nativeFailure = false
         val id =
             executeWebViewMessage(message, request, scriptChars) { result, failedNativeExecution ->
@@ -641,7 +666,7 @@ class JsWebViewContext internal constructor(
 
     private fun executeWebViewMessage(
         message: JsWebViewMessage,
-        request: JsWebViewBlockingRequest<JsWebViewProtocolValue>,
+        request: JsWebViewBlockingRequest<JsWebViewReply>,
         scriptChars: Int?,
         complete: JsWebViewRequestCompletion,
     ): Int {
@@ -688,7 +713,7 @@ class JsWebViewContext internal constructor(
     private fun evaluateWebViewMessage(
         message: JsWebViewMessage,
         requestId: Int = 0,
-        request: JsWebViewBlockingRequest<JsWebViewProtocolValue>? = null,
+        request: JsWebViewBlockingRequest<JsWebViewReply>? = null,
         scriptChars: Int? = null,
     ) {
         val initializedWebView =
@@ -730,7 +755,7 @@ class JsWebViewContext internal constructor(
 
     private fun completeRequest(
         requestId: Int,
-        result: Result<JsWebViewProtocolValue>,
+        result: Result<JsWebViewReply>,
         nativeFailure: Boolean = false,
     ) {
         val request = withPendingRequests { it.remove(requestId) }
@@ -866,11 +891,14 @@ class JsWebViewContext internal constructor(
         return null
     }
 
-    private fun dispatchWebViewNativeCallback(block: () -> Unit) {
+    private fun dispatchWebViewNativeCallback(
+        start: CoroutineStart = CoroutineStart.DEFAULT,
+        block: CoroutineScope.() -> Unit,
+    ) {
         val loop = core.eventLoop
         if (core.isClosed) return
-        checkNotNull(loop) { "JsContext has no event loop attached" }.launch {
-            runIfOpen(block)
+        checkNotNull(loop) { "JsContext has no event loop attached" }.launch(start = start) {
+            runIfOpen { block() }
         }
     }
 
@@ -880,12 +908,6 @@ class JsWebViewContext internal constructor(
     private fun registerFunctionCallback(value: JsFunctionScope.(args: List<JsValue>) -> JsValue): Int {
         val callbackId = callbackId++
         functionByCallbackId[callbackId] = value
-        return callbackId
-    }
-
-    private fun registerPromiseExecutor(executor: JsScope.(resolve: JsFunction, reject: JsFunction) -> Unit): Int {
-        val callbackId = callbackId++
-        promiseExecutorByCallbackId[callbackId] = executor
         return callbackId
     }
 

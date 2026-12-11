@@ -4,9 +4,15 @@ import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.CoroutineContext
 
 expect sealed interface JsPromise : JsObject
 
@@ -39,57 +45,98 @@ fun JsPromise(
     ) -> Unit,
 ): JsPromise = JsPromise(scope.context, executor).autoClose()
 
-private fun JsEventLoop?.checkNotNull(): JsEventLoop = checkNotNull(this) { "JsContext has no event loop attached" }
-
 class JsPromiseScope internal constructor(
     context: JsContext,
 ) : JsScope(context),
-    CoroutineScope by context.core.eventLoop.checkNotNull()
+    CoroutineScope {
+    override lateinit var coroutineContext: CoroutineContext
+        private set
 
-internal inline fun <T> jsPromiseScoped(
-    context: JsContext,
-    block: JsPromiseScope.() -> T,
-): T = JsPromiseScope(context).use(block)
+    internal suspend fun runBlock(block: suspend JsPromiseScope.() -> JsValue): JsValue =
+        coroutineScope {
+            this@JsPromiseScope.coroutineContext = coroutineContext
+            block()
+        }
+}
 
 /**
  * Creates a promise and passes [block]'s result to its JavaScript resolve function before closing the block's scope.
- * Returning a wrapper owned by another scope leaves its lifetime unchanged.
+ * The first executor call launches [block] with [start], once both callbacks are available.
+ * The promise waits for coroutines launched in [JsPromiseScope] before settling. Cancelling that scope
+ * rejects the promise. Returning a wrapper owned by another scope leaves its lifetime unchanged.
+ * Closing the context cancels the producer and its children. The event loop stays available to other
+ * contexts. [await] and [JsContext.invokeOnClose] receive the cause of an abnormal closure.
+ *
+ * @throws IllegalArgumentException if [start] is [CoroutineStart.LAZY]. A JS promise cannot start its producer.
  */
 context(scope: JsScope)
 fun JsPromise(
     start: CoroutineStart = CoroutineStart.DEFAULT,
     block: suspend JsPromiseScope.() -> JsValue,
 ): JsPromise {
-    val context = scope.context
-    val eventLoop = context.core.eventLoop.checkNotNull()
-    lateinit var resolve: JsFunction
-    lateinit var reject: JsFunction
-    val promise =
-        JsPromise { res, rej ->
-            resolve = res.escape()
-            reject = rej.escape()
-        }
-    eventLoop
-        .launch(start = start) {
-            jsPromiseScoped(context) {
-                autoClose(resolve)
-                autoClose(reject)
-                val value =
-                    try {
-                        block()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        reject(JsObject(e))
-                        return@launch
-                    }
-                resolve(value)
+    require(start != CoroutineStart.LAZY) { "JsPromise does not support CoroutineStart.LAZY" }
+    val owner = scope.context
+    val eventLoop = owner.core.requireEventLoop()
+    var pendingBlock: (suspend JsPromiseScope.() -> JsValue)? = block
+    var producer: Job? = null
+
+    fun launchProducer(
+        resolve: JsFunction,
+        reject: JsFunction,
+    ): Job {
+        val promiseScope = JsPromiseScope(owner)
+        promiseScope.autoClose(resolve.escape())
+        promiseScope.autoClose(reject.escape())
+        val job =
+            eventLoop.launch(start = start) {
+                // ATOMIC can enter a cancelled job after a failed constructor has discarded its block.
+                val produce = pendingBlock ?: return@launch
+                pendingBlock = null
+                owner.runIfOpen {
+                    promiseScope.settle(resolve, reject, produce)
+                    // A deferred executor can start after the loop is already waiting for the JS result.
+                    eventLoop.requestTick()
+                }
             }
-        }.invokeOnCompletion {
-            resolve.close()
-            reject.close()
+        val registration = owner.invokeOnClose { job.cancel() }
+        job.invokeOnCompletion {
+            registration.dispose()
+            promiseScope.close()
         }
-    return promise
+        return job
+    }
+
+    return try {
+        JsPromise executor@{ resolve, reject ->
+            if (pendingBlock == null || producer != null || !eventLoop.isActive) return@executor
+            producer = launchProducer(resolve, reject)
+        }
+    } catch (e: Throwable) {
+        // A custom constructor can invoke or retain the executor and then throw.
+        pendingBlock = null
+        producer?.cancel()
+        throw e
+    }
+}
+
+private suspend fun JsPromiseScope.settle(
+    resolve: JsFunction,
+    reject: JsFunction,
+    block: suspend JsPromiseScope.() -> JsValue,
+) {
+    val owner = context
+    val value =
+        try {
+            runBlock(block)
+        } catch (e: Exception) {
+            if (owner.isClosed) throw e
+            // A local cancellation leaves the producer active and its JS promise waiting for a result.
+            if (e is CancellationException) currentCoroutineContext().ensureActive()
+            reject(JsObject(e))
+            return
+        }
+    owner.core.checkOpen()
+    resolve(value)
 }
 
 context(scope: JsScope)
@@ -99,15 +146,25 @@ suspend fun JsValue.await(): JsValue {
 }
 
 internal suspend fun JsValue.awaitInScope(scope: JsScope): JsValue {
+    val owner = context
     val waiter =
-        context.core.eventLoop
-            .checkNotNull()
+        owner.core
+            .requireEventLoop()
             .async(start = CoroutineStart.UNDISPATCHED) { runCatching { _awaitInScope(scope) } }
-    return try {
-        waiter.await().fold({ it }, { throw it })
-    } finally {
-        waiter.cancel()
-    }
+    val result =
+        try {
+            waiter.await()
+        } catch (e: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            // Read the original cancellation before stack-trace recovery. A later close can have a different cause.
+            val cause = waiter.getCompletionExceptionOrNull()?.cause
+            if (cause != null && owner.core.isClosedWithCause(cause)) throw cause
+            throw e
+        } finally {
+            if (!waiter.isCompleted) waiter.cancel()
+        }
+    // The context can close after the waiter finishes but before its caller resumes.
+    return result.getOrThrow().also { owner.core.checkOpen() }
 }
 
 private fun <T> CancellableContinuation<T>.resumeOnce(result: Result<T>) {
@@ -123,13 +180,13 @@ private fun <T> CancellableContinuation<T>.resumeOnce(result: Result<T>) {
 @Suppress("FunctionName")
 private suspend fun JsValue._awaitInScope(scope: JsScope): JsValue {
     val thiz = this
+    val owner = context
     return with(scope) {
         var value = thiz
         while (true) {
             val then = (value as? JsObject)?.get("then") as? JsFunction ?: break
             value =
                 suspendCancellableCoroutine { cont ->
-                    val owner = context
                     val closeRegistration =
                         owner.invokeOnClose { cause ->
                             cont.resumeOnce(Result.failure(cause ?: JsContextClosedException(owner.id)))
@@ -181,6 +238,8 @@ private suspend fun JsValue._awaitInScope(scope: JsScope): JsValue {
                         cont.resumeOnce(Result.failure(e))
                     }
                 }
+            // A resolved wrapper may have been released while this continuation was queued.
+            owner.core.checkOpen()
         }
         if (value === thiz) JsValueAlias(thiz) else value
     }

@@ -400,18 +400,7 @@ actual class JsEngineContext :
 
     actual override fun createPromise(executor: JsScope.(resolve: JsFunction, reject: JsFunction) -> Unit): JsPromise =
         jsScoped(this) {
-            (
-                promiseClass.invokeAsConstructor(
-                    JsFunction {
-                        executor(
-                            this,
-                            it[0] as JsFunction,
-                            it[1] as JsFunction,
-                        )
-                        UNDEFINED
-                    },
-                ) as JsPromise
-            ).escape()
+            createPromise(executor) { (promiseClass.invokeAsConstructor(it) as JsPromise).escape() }
         }
 
     actual override fun createString(value: String): JsString = createValue(value) as JsString

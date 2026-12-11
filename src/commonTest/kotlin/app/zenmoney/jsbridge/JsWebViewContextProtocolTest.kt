@@ -13,7 +13,10 @@ import app.zenmoney.jsbridge.webview.testJsWebViewContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -447,6 +450,139 @@ class JsWebViewContextProtocolTest {
     @Test
     fun closingWithPendingRequestInPromiseExecutorDoesNotCancelEventLoop() = assertCloseDuringNativeCallback(isPromise = true)
 
+    @Test
+    fun creatingPromiseWithoutEventLoopFailsBeforeExportingHandles() {
+        var created = false
+        testJsWebViewContext {
+            created = true
+            callbackWebView { error("Unexpected request") }
+        }.use { context ->
+            jsScoped(context) {
+                val error = assertFailsWith<IllegalStateException> { JsPromise { _, _ -> error("Unexpected executor") } }
+                assertEquals("JsContext has no event loop attached", error.message)
+                assertFalse(created)
+            }
+        }
+    }
+
+    @Test
+    fun invalidPromiseReplyReleasesAllExportedHandles() =
+        runTest {
+            val loop = JsEventLoop(coroutineContext)
+            val webView =
+                FakeJsWebView { script ->
+                    val id = requestIdRegex.find(script)?.groupValues?.get(1) ?: return@FakeJsWebView
+                    if (script.contains("""dispatch(["p"]""")) {
+                        // The last handle describes an object instead of a promise.
+                        onMessage("""["p",$id,["h",8589934594],["h",8589934595],["h",1]]""")
+                    } else {
+                        onMessage("""["r",$id,42]""")
+                    }
+                }
+            testJsWebViewContext { webView }.use { context ->
+                context.core.eventLoop = loop
+                assertFailsWith<IllegalStateException> { context.createPromise { _, _ -> error("Unexpected executor") } }
+                context.evaluateScript("42").close()
+                assertEquals(
+                    JsWebViewMessage.UpdateRefCounts(intIntMapOf(1, -1, 2, -1, 3, -1)).toScript() +
+                        JsWebViewMessage.WrapScript("42").toScript(2),
+                    webView.scripts.last(),
+                )
+                loop.runAndComplete()
+            }
+        }
+
+    @Test
+    fun mismatchedReplyKindsReleaseTheirHandlesWithoutRunningTheExecutor() =
+        runTest {
+            val loop = JsEventLoop(coroutineContext)
+            val webView =
+                FakeJsWebView { script ->
+                    when (val id = requestIdRegex.find(script)?.groupValues?.get(1)) {
+                        "1" -> onMessage("""["r",$id,["h",4]]""")
+                        "2" -> onMessage("""["p",$id,["h",8589934594],["h",8589934595],["h",12884901889]]""")
+                        "3" -> onMessage("""["r",$id,42]""")
+                    }
+                }
+            testJsWebViewContext { webView }.use { context ->
+                context.core.eventLoop = loop
+                var called = false
+                assertFailsWith<IllegalStateException> { context.createPromise { _, _ -> called = true } }
+                assertFailsWith<IllegalStateException> { context.evaluateScript("42") }
+                assertEquals(42, context.evaluateScript("42").use { it.int })
+                assertEquals(
+                    JsWebViewMessage.UpdateRefCounts(intIntMapOf(4, -1)).toScript() +
+                        JsWebViewMessage.WrapScript("42").toScript(2),
+                    webView.scripts[webView.scripts.lastIndex - 1],
+                )
+                assertEquals(
+                    JsWebViewMessage.UpdateRefCounts(intIntMapOf(1, -1, 2, -1, 3, -1)).toScript() +
+                        JsWebViewMessage.WrapScript("42").toScript(3),
+                    webView.scripts.last(),
+                )
+                loop.runAndComplete()
+                assertFalse(called)
+            }
+        }
+
+    @Test
+    fun cancellingBeforePromiseExecutorRunsReleasesHandlesWithoutCallingIt() =
+        runTest {
+            val loop = JsEventLoop(coroutineContext)
+            val webView = callbackWebView { id -> onMessage("""["r",$id,42]""") }
+            testJsWebViewContext { webView }.use { context ->
+                context.core.eventLoop = loop
+                var called = false
+                jsScoped(context) { JsPromise { _, _ -> called = true } }
+                loop.cancel()
+                testScheduler.runCurrent()
+
+                assertFalse(called)
+                context.evaluateScript("42").close()
+                assertEquals(
+                    JsWebViewMessage.UpdateRefCounts(intIntMapOf(1, -1, 2, -1, 3, -1)).toScript() +
+                        JsWebViewMessage.WrapScript("42").toScript(2),
+                    webView.scripts.last(),
+                )
+            }
+        }
+
+    @Test
+    fun cancellingLoopFromAnotherThreadReleasesQueuedPromiseOnItsDispatcher() =
+        runTest {
+            // Keep the JS dispatcher paused while another thread cancels the shared loop.
+            val scheduler = TestCoroutineScheduler()
+            val loop = JsEventLoop(StandardTestDispatcher(scheduler))
+            val webView = callbackWebView { id -> onMessage("""["r",$id,42]""") }
+            testJsWebViewContext { webView }.use { owner ->
+                owner.core.eventLoop = loop
+                var started = false
+                jsScoped(owner) {
+                    JsPromise {
+                        started = true
+                        JsNumber(42)
+                    }
+                }
+                owner.evaluateScript("42").close() // Flush the released promise wrapper.
+
+                val failure = IllegalArgumentException("Loop cancelled")
+                withContext(Dispatchers.Default) { loop.cancel(failure) }
+                owner.evaluateScript("42").close()
+                assertEquals(JsWebViewMessage.WrapScript("42").toScript(3), webView.scripts.last())
+
+                scheduler.runCurrent()
+                assertFalse(started)
+                owner.evaluateScript("42").close()
+                assertEquals(
+                    JsWebViewMessage.UpdateRefCounts(intIntMapOf(2, -1, 3, -1)).toScript() +
+                        JsWebViewMessage.WrapScript("42").toScript(4),
+                    webView.scripts.last(),
+                )
+                val received = withTimeout(1_000) { assertFailsWith<IllegalArgumentException> { loop.runAndComplete() } }
+                assertSame(failure, received)
+            }
+        }
+
     private fun callbackWebView(onNestedRequest: FakeJsWebView.(String) -> Unit) =
         FakeJsWebView { script ->
             val id = requestIdRegex.find(script)?.groupValues?.get(1) ?: return@FakeJsWebView
@@ -455,9 +591,8 @@ class JsWebViewContextProtocolTest {
                     onMessage("""["r",$id,["h",8589934593]]""")
                 }
 
-                script.contains("""dispatch(["p",""") -> {
-                    onMessage("""["p",0,["h",8589934594],["h",8589934595]]""")
-                    onMessage("""["r",$id,["h",12884901889]]""")
+                script.contains("""dispatch(["p"]""") -> {
+                    onMessage("""["p",$id,["h",8589934594],["h",8589934595],["h",12884901889]]""")
                 }
 
                 else -> {
@@ -517,6 +652,47 @@ class JsWebViewContextProtocolTest {
                 withTimeout(1_000) { eventLoop.runAndComplete() }
                 assertTrue(context.isClosed)
                 context.invokeOnClose { assertSame(original, it) }
+            }
+        }
+
+    @Test
+    fun suspendingPromiseStillReportsClosureOfAnotherContext() =
+        runTest {
+            val eventLoop = JsEventLoop(coroutineContext)
+            val other = testJsWebViewContext { error("Unexpected WebView creation") }.also { it.close() }
+            val webView = callbackWebView { error("Unexpected nested request") }
+            testJsWebViewContext { webView }.use { context ->
+                context.core.eventLoop = eventLoop
+                jsScoped(context) {
+                    JsPromise {
+                        context.closeAsync()
+                        jsScoped(other) { eval("42") }
+                    }
+                }
+                val failure = assertFailsWith<JsContextClosedException> { withTimeout(1_000) { eventLoop.runAndComplete() } }
+                assertEquals(other.id, failure.contextId)
+            }
+        }
+
+    @Test
+    fun detachmentDoesNotHideAnotherContextsFailure() =
+        runTest {
+            val eventLoop = JsEventLoop(coroutineContext)
+            val other = testJsWebViewContext { error("Unexpected WebView creation") }
+            val failure = JsWebViewContextDetachedException(other.id)
+            other.core.closeWithCause(failure)
+            val webView = callbackWebView { error("Unexpected nested request") }
+            testJsWebViewContext { webView }.use { context ->
+                context.core.eventLoop = eventLoop
+                jsScoped(context) {
+                    JsPromise {
+                        context.core.closeWithCause(JsWebViewContextDetachedException(context.id))
+                        jsScoped(other) { eval("42") }
+                    }
+                }
+                val received = assertFailsWith<JsWebViewContextDetachedException> { withTimeout(1_000) { eventLoop.runAndComplete() } }
+                assertEquals(other.id, received.contextId)
+                assertSame(failure, generateSequence<Throwable>(received) { it.cause }.last())
             }
         }
 

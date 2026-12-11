@@ -355,18 +355,10 @@ actual class JsEngineContext :
             .also { registerValue(it) }
 
     actual override fun createPromise(executor: JsScope.(resolve: JsFunction, reject: JsFunction) -> Unit): JsPromise =
-        createFunction {
-            executor(
-                this,
-                it[0] as JsFunction,
-                it[1] as JsFunction,
-            )
-            UNDEFINED
-        }.use {
-            JsPromiseImpl(
-                this,
-                jsPromise.checkNotNull().constructWithArguments(listOf((it as JsFunctionImpl).jsValue))!!,
-            ).also { registerValue(it) }
+        createPromise(executor) {
+            val promise = jsPromise.checkNotNull().constructWithArguments(listOf((it as JsFunctionImpl).jsValue))
+            throwExceptionIfNeeded()
+            JsPromiseImpl(this, promise!!).also { registerValue(it) }
         }
 
     actual override fun createString(value: String): JsString = createValue(value) as JsString

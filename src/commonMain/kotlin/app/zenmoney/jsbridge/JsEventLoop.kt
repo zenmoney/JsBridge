@@ -291,6 +291,10 @@ class JsEventLoop(
         }
         jsTicks.add(jsTick)
         microtaskCheckpoints.add(microtaskCheckpoint)
+        requestTick()
+    }
+
+    internal fun requestTick() {
         queuedCallbacks.trySend(Unit)
     }
 
@@ -346,7 +350,7 @@ class JsEventLoop(
                     val event = it.getOrNull(0)?.stringOrNull
                     if (event == "queued") {
                         if (!isCompleting && job.isActive && !this.context.isClosed && this.context.core.eventLoop === this@JsEventLoop) {
-                            queuedCallbacks.trySend(Unit)
+                            requestTick()
                         }
                         return@JsFunction JsUndefined()
                     }

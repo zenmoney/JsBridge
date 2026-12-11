@@ -9,6 +9,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class JsWebViewProtocolTest {
@@ -301,10 +302,10 @@ class JsWebViewProtocolTest {
                 object : JsWebViewMessageHandler.Listener {
                     override fun onSuccess(
                         requestId: Int,
-                        result: JsWebViewProtocolValue,
+                        result: JsWebViewReply,
                     ) {
                         assertEquals(3, requestId)
-                        messages += result
+                        messages += assertIs<JsWebViewProtocolValue>(result)
                     }
 
                     override fun onFailure(
@@ -318,12 +319,6 @@ class JsWebViewProtocolTest {
                         thiz: JsWebViewProtocolValue,
                         args: List<JsWebViewProtocolValue>,
                     ) = error("Unexpected function")
-
-                    override fun onPromiseExecutor(
-                        executorCallbackId: Int,
-                        resolve: JsWebViewProtocolValue,
-                        reject: JsWebViewProtocolValue,
-                    ) = error("Unexpected promise executor")
 
                     override fun onDeallocate(handle: Int) = error("Unexpected deallocate")
                 },
@@ -377,7 +372,7 @@ class JsWebViewProtocolTest {
                 object : JsWebViewMessageHandler.Listener {
                     override fun onSuccess(
                         requestId: Int,
-                        result: JsWebViewProtocolValue,
+                        result: JsWebViewReply,
                     ) = error("Unexpected result")
 
                     override fun onFailure(
@@ -396,12 +391,6 @@ class JsWebViewProtocolTest {
                         receivedThis = thiz
                         receivedArgs = args
                     }
-
-                    override fun onPromiseExecutor(
-                        executorCallbackId: Int,
-                        resolve: JsWebViewProtocolValue,
-                        reject: JsWebViewProtocolValue,
-                    ) = error("Unexpected promise executor")
 
                     override fun onDeallocate(handle: Int) = error("Unexpected deallocate")
                 },
@@ -434,17 +423,18 @@ class JsWebViewProtocolTest {
     fun dispatchesErrorPromiseAndDeallocateMessages() {
         var failedRequestId = 0
         var failure: JsWebViewProtocolValue? = null
-        var promiseCallbackId = 0
-        var receivedResolve: JsWebViewProtocolValue? = null
-        var receivedReject: JsWebViewProtocolValue? = null
+        lateinit var reply: JsWebViewPromiseReply
         var deallocatedHandle = 0
         val handler =
             JsWebViewMessageHandler(
                 object : JsWebViewMessageHandler.Listener {
                     override fun onSuccess(
                         requestId: Int,
-                        result: JsWebViewProtocolValue,
-                    ) = error("Unexpected result")
+                        result: JsWebViewReply,
+                    ) {
+                        assertEquals(6, requestId)
+                        reply = assertIs<JsWebViewPromiseReply>(result)
+                    }
 
                     override fun onFailure(
                         requestId: Int,
@@ -461,16 +451,6 @@ class JsWebViewProtocolTest {
                         args: List<JsWebViewProtocolValue>,
                     ) = error("Unexpected function")
 
-                    override fun onPromiseExecutor(
-                        executorCallbackId: Int,
-                        resolve: JsWebViewProtocolValue,
-                        reject: JsWebViewProtocolValue,
-                    ) {
-                        promiseCallbackId = executorCallbackId
-                        receivedResolve = resolve
-                        receivedReject = reject
-                    }
-
                     override fun onDeallocate(handle: Int) {
                         deallocatedHandle = handle
                     }
@@ -478,14 +458,14 @@ class JsWebViewProtocolTest {
             )
 
         handler.handle("""["e",4,"failure"]""")
-        handler.handle("""["p",5,"resolve","reject"]""")
+        handler.handle("""["p",6,"resolve","reject",["h",12884901889]]""")
         handler.handle("""["d",7]""")
 
         assertEquals(4, failedRequestId)
         assertEquals("failure", failure?.decodeString())
-        assertEquals(5, promiseCallbackId)
-        assertEquals("resolve", receivedResolve?.decodeString())
-        assertEquals("reject", receivedReject?.decodeString())
+        assertEquals("resolve", reply.resolve.decodeString())
+        assertEquals("reject", reply.reject.decodeString())
+        assertEquals(JsWebViewProtocolHandle.encode(1, JsWebViewProtocolHandleType.PROMISE), reply.promise.decodeHandle())
         assertEquals(7, deallocatedHandle)
     }
 
@@ -497,7 +477,7 @@ class JsWebViewProtocolTest {
                 object : JsWebViewMessageHandler.Listener {
                     override fun onSuccess(
                         requestId: Int,
-                        result: JsWebViewProtocolValue,
+                        result: JsWebViewReply,
                     ) {
                         dispatchCount++
                     }
@@ -518,14 +498,6 @@ class JsWebViewProtocolTest {
                         dispatchCount++
                     }
 
-                    override fun onPromiseExecutor(
-                        executorCallbackId: Int,
-                        resolve: JsWebViewProtocolValue,
-                        reject: JsWebViewProtocolValue,
-                    ) {
-                        dispatchCount++
-                    }
-
                     override fun onDeallocate(handle: Int) {
                         dispatchCount++
                     }
@@ -536,6 +508,9 @@ class JsWebViewProtocolTest {
             """["r",3,7] trailing""",
             """["r",18446744073709551617,7]""",
             """["r",3,["h",18446744073709551617]]""",
+            """["p",6,"resolve","reject"]""",
+            """["p",6,5,"resolve","reject",["h",12884901889]]""",
+            """["p",6,"resolve","reject",["h",12884901889]] trailing""",
         ).forEach { message ->
             assertFails { handler.handle(message) }
         }
@@ -555,7 +530,7 @@ class JsWebViewProtocolTest {
                 object : JsWebViewMessageHandler.Listener {
                     override fun onSuccess(
                         requestId: Int,
-                        result: JsWebViewProtocolValue,
+                        result: JsWebViewReply,
                     ) = error("Unexpected result")
 
                     override fun onFailure(
@@ -569,12 +544,6 @@ class JsWebViewProtocolTest {
                         thiz: JsWebViewProtocolValue,
                         args: List<JsWebViewProtocolValue>,
                     ) = error("Unexpected function")
-
-                    override fun onPromiseExecutor(
-                        executorCallbackId: Int,
-                        resolve: JsWebViewProtocolValue,
-                        reject: JsWebViewProtocolValue,
-                    ) = error("Unexpected promise executor")
 
                     override fun onDeallocate(handle: Int) = error("Unexpected deallocate")
                 },
