@@ -129,9 +129,10 @@ private suspend fun JsValue._awaitInScope(scope: JsScope): JsValue {
             val then = (value as? JsObject)?.get("then") as? JsFunction ?: break
             value =
                 suspendCancellableCoroutine { cont ->
+                    val owner = context
                     val closeRegistration =
-                        context.invokeOnClose { cause ->
-                            cont.resumeOnce(Result.failure(cause ?: IllegalStateException("JsContext is closed")))
+                        owner.invokeOnClose { cause ->
+                            cont.resumeOnce(Result.failure(cause ?: JsContextClosedException(owner.id)))
                         }
                     cont.invokeOnCancellation {
                         closeRegistration.dispose()

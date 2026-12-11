@@ -134,7 +134,7 @@ internal abstract class AbstractJsWebView<T : Any>(
         submit(guardedScript, onEvaluationEvent, onFailure) { result ->
             when (result) {
                 true -> null
-                false -> JsWebViewContextDetachedException()
+                false -> JsWebViewContextDetachedException(contextId)
                 null -> IllegalStateException("Unexpected JsWebView native execution result")
             }
         }

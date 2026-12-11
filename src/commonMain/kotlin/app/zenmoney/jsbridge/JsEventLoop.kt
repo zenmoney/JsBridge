@@ -266,7 +266,7 @@ class JsEventLoop(
         context: JsContext,
         policies: JsEventLoopPolicies = JsEventLoopPolicies(),
     ) {
-        check(!context.isClosed) { "JsContext is already closed" }
+        context.core.checkOpen()
         require(context.core.eventLoop == null || context.core.eventLoop == this) { "JsContext already has an event loop" }
         if (context.core.eventLoop == this) {
             return
@@ -884,15 +884,16 @@ class JsEventLoop(
                 val tick = jsTicks[index]
                 val nextTick = if (index + 1 < jsTicks.size) jsTicks[index + 1] else null
                 if (job.isActive && !tick.isClosed) {
+                    val context = tick.context
                     val timerIdForTick =
-                        if (timerId != null && contextId != null && tick.context.core.id == contextId) {
+                        if (timerId != null && contextId != null && context.id == contextId) {
                             timerId
                         } else {
                             null
                         }
                     val tickShouldContinue =
-                        try {
-                            jsScoped(tick.context) {
+                        context.runIfOpen {
+                            jsScoped(context) {
                                 val result =
                                     if (timerIdForTick != null) {
                                         tick(JsNumber(timerIdForTick))
@@ -909,17 +910,13 @@ class JsEventLoop(
                                         revision = revision * 10 + (state[index] - '0')
                                         index++
                                     }
-                                    updateObservedWork(tick.context, revision, state[index + 1] == '1')
+                                    updateObservedWork(context, revision, state[index + 1] == '1')
                                     state[0] == '1'
                                 } else {
                                     result.boolean
                                 }
                             }
-                        } catch (_: JsWebViewContextDetachedException) {
-                            // The failed RPC closed this detached context. Retire its tick and
-                            // continue processing the remaining attachments.
-                            false
-                        }
+                        } ?: false
                     if (timerIdForTick != null) {
                         timerId = null
                     }

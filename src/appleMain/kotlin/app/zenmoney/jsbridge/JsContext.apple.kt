@@ -89,7 +89,13 @@ actual class JsEngineContext :
     @Suppress("PropertyName")
     private var _jsContext: JSContext? = JSContext()
     internal val jsContext: JSContext
-        get() = checkNotNull(_jsContext) { "JsContext is already closed" }
+        get() = _jsContext.checkNotNull()
+
+    private fun <T : Any> T?.checkNotNull(): T {
+        if (this != null) return this
+        core.checkOpen()
+        error("Missing JavaScriptCore value")
+    }
 
     actual override var getPlainValueOf: JsScope.(value: JsValue, state: JsPlainValueState) -> Any? = { value, state ->
         toBasicPlainValue(value, state)
@@ -518,5 +524,3 @@ actual class JsEngineContext :
         key: String,
     ): JsValue = createValue((obj as JsObjectImpl).jsValue.objectForKeyedSubscript(key))
 }
-
-private fun JSValue?.checkNotNull(): JSValue = checkNotNull(this) { "JsContext is already closed" }

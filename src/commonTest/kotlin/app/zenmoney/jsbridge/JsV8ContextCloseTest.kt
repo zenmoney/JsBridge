@@ -25,16 +25,18 @@ abstract class JsV8ContextCloseTest {
                     var closedInside = false
                     var releasedInside = false
                     engine.invokeOnClose { notified = true }
-                    assertFailsWith<IllegalStateException> {
-                        jsScoped(engine) {
-                            JsPromise { _, _ ->
-                                val result = JsNumber(42)
-                                engine.close()
-                                closedInside = notified && _context == null && result.core.scope == null && engine.eventLoop == null
-                                releasedInside = isRuntimeClosed(engine)
+                    val failure =
+                        assertFailsWith<JsContextClosedException> {
+                            jsScoped(engine) {
+                                JsPromise { _, _ ->
+                                    val result = JsNumber(42)
+                                    engine.close()
+                                    closedInside = notified && _context == null && result.core.scope == null && engine.eventLoop == null
+                                    releasedInside = isRuntimeClosed(engine)
+                                }
                             }
                         }
-                    }
+                    assertEquals(engine.id, failure.contextId)
                     assertTrue(closedInside)
                     assertFalse(releasedInside)
                     assertTrue(isRuntimeClosed(engine))
@@ -66,7 +68,7 @@ abstract class JsV8ContextCloseTest {
                                 cleanup.invokeOnCompletion { reported = it }
                                 result
                             }
-                        assertFailsWith<IllegalStateException> { engine.evaluateScript("closeContext()") }
+                        engine.evaluateScript("setImmediate(closeContext)").close()
                         other.evaluateScript("globalThis.result = 0; setImmediate(() => { result = 42; })").close()
 
                         withTimeout(1_000) { loop.runAndComplete() }
@@ -100,8 +102,8 @@ abstract class JsV8ContextCloseTest {
                     engine.UNDEFINED
                 }
 
-            assertFailsWith<IllegalStateException> { engine.evaluateScript("outer()") }
-            assertIs<IllegalStateException>(nestedFailure)
+            assertFailsWith<JsContextClosedException> { engine.evaluateScript("outer()") }
+            assertIs<JsContextClosedException>(nestedFailure)
             assertTrue(pendingAfterNestedCall)
             assertTrue(closed.isCompleted)
             assertFalse(closed.isCancelled)
@@ -119,7 +121,7 @@ abstract class JsV8ContextCloseTest {
                         engine.UNDEFINED
                     }
                 val obj = eval("({ get value() { closeContext(); } })") as JsObject
-                assertFailsWith<IllegalStateException> { obj["value"] }
+                assertFailsWith<JsContextClosedException> { obj["value"] }
                 assertTrue(isRuntimeClosed(engine))
             }
         }

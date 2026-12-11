@@ -192,10 +192,9 @@ class JsWebViewContext internal constructor(
     override val UNDEFINED: JsUndefined = JsWebViewUndefined(this).also { registerWebViewValue(it) }
 
     init {
-        invokeOnClose {
+        invokeOnClose { cause ->
             pendingRequestsLock.withLock { creatingWebView }?.cancelIfNotStarted()
-            runtimeReady?.complete(Result.failure(IllegalStateException("JsContext is closed")))
-            cancelPendingRequests()
+            failPendingRequests(cause, nativeFailure = false)
         }
     }
 
@@ -497,6 +496,7 @@ class JsWebViewContext internal constructor(
             jsFunctionScoped(this) {
                 _thiz = createWebViewValue(thiz).autoClose()
                 val result = callback(args.map(::createWebViewValue).autoClose())
+                if (core.isClosed) return@jsFunctionScoped
                 sendWebViewCommand(
                     JsWebViewMessage.CompleteNativeCallback(
                         jsCallbackId = jsCallbackId,
@@ -609,8 +609,9 @@ class JsWebViewContext internal constructor(
         try {
             return request.await()
         } catch (failure: Throwable) {
+            // A nested request may have closed the context and already published its own diagnostics.
             val error =
-                if (failure is JsWebViewContextNativeEvaluationException) {
+                if (failure is JsWebViewContextNativeEvaluationException && failure.diagnostics == null) {
                     JsWebViewContextNativeEvaluationException(
                         domain = failure.domain,
                         code = failure.code,
@@ -622,7 +623,7 @@ class JsWebViewContext internal constructor(
                 } else {
                     failure
                 }
-            if (error is JsWebViewContextTimeoutException) error.attachDiagnostics(diagnostics.snapshot(id))
+            if (error is JsWebViewContextTimeoutException && error.diagnostics == null) error.attachDiagnostics(diagnostics.snapshot(id))
             // A timeout or native failure leaves execution and refcounts uncertain. Retire the
             // context even if a reply arrives later; the submitted operation must not be retried.
             // This runs on the context's dispatcher after completed replies have been decoded.
@@ -647,8 +648,9 @@ class JsWebViewContext internal constructor(
         var id = -1
         val termination =
             withPendingRequests {
+                core.checkOpen()
                 val failure = webView?.rendererTermination?.terminationCause
-                if (!core.isClosed && failure == null) {
+                if (failure == null) {
                     id = requestId++
                     it[id] = JsWebViewPendingRequest(request, complete)
                 }
@@ -656,10 +658,6 @@ class JsWebViewContext internal constructor(
             }
         if (termination != null) {
             complete(Result.failure(termination), true)
-            return -1
-        }
-        if (id < 0) {
-            complete(Result.failure(IllegalStateException("JsContext is closed")), false)
             return -1
         }
         try {
@@ -770,9 +768,14 @@ class JsWebViewContext internal constructor(
         }
     }
 
-    private fun cancelPendingRequests() {
-        for (pending in takePendingRequests()) {
-            pending.complete(Result.failure(IllegalStateException("JsContext is closed")), false)
+    private fun failPendingRequests(
+        cause: Throwable?,
+        nativeFailure: Boolean,
+    ) {
+        val requests = takePendingRequests()
+        runtimeReady?.complete(Result.failure(cause ?: JsContextClosedException(id)))
+        for (pending in requests) {
+            pending.complete(Result.failure(cause ?: JsContextClosedException(id)), nativeFailure)
         }
     }
 
@@ -782,7 +785,7 @@ class JsWebViewContext internal constructor(
         }
 
     private fun getOrCreateWebView(): JsWebView {
-        check(!core.isClosed) { "JsContext is closed" }
+        core.checkOpen()
         val existing = webView
         if (existing != null) {
             existing.rendererTermination.terminationCause?.let { throw it }
@@ -793,7 +796,7 @@ class JsWebViewContext internal constructor(
         val ready = JsWebViewBlockingRequest<Unit>(JsWebViewRequestDiagnostics(id, "initializeRuntime", runtimeDiagnostics, timeSource))
         val acquire =
             pendingRequestsLock.withLock {
-                check(!core.isClosed) { "JsContext is closed" }
+                core.checkOpen()
                 checkNotNull(createAdapter) { "JsWebView factory has already been used" }.also {
                     createAdapter = null
                     creatingWebView = creation
@@ -812,7 +815,7 @@ class JsWebViewContext internal constructor(
             val observer = created.rendererTermination.invokeOnTermination(::onRendererTerminated)
             invokeOnClose { observer.dispose() }
             created.rendererTermination.terminationCause?.let { throw it }
-            check(!core.isClosed) { "JsContext is closed" }
+            core.checkOpen()
             runtimeDiagnostics.record(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
             created.initializeRuntime({ event ->
                 runtimeDiagnostics.record(event)
@@ -835,9 +838,7 @@ class JsWebViewContext internal constructor(
 
     private fun onRendererTerminated(error: Throwable) {
         core.recordCloseCause(error)
-        val requests = takePendingRequests()
-        runtimeReady?.complete(Result.failure(error))
-        requests.forEach { it.complete(Result.failure(error), true) }
+        failPendingRequests(error, nativeFailure = true)
         // Only the owning thread may release JS handles. An unattached context observes the failure on its next request.
         val loop = core.eventLoop ?: return
         if (blockingCallDepth == 0) {
@@ -866,13 +867,11 @@ class JsWebViewContext internal constructor(
     }
 
     private fun dispatchWebViewNativeCallback(block: () -> Unit) {
+        val loop = core.eventLoop
         if (core.isClosed) return
-        checkNotNull(core.eventLoop) { "JsContext has no event loop attached" }
-            .launch {
-                if (!core.isClosed) {
-                    block()
-                }
-            }
+        checkNotNull(loop) { "JsContext has no event loop attached" }.launch {
+            runIfOpen(block)
+        }
     }
 
     private inline fun <T> withPendingRequests(block: (JsWebViewPendingRequests) -> T): T =

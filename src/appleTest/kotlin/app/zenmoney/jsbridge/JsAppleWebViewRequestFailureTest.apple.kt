@@ -255,7 +255,8 @@ class JsAppleWebViewRequestFailureTest {
             webView.evaluateString("$invalidate; 'ready'")
             val started = NSDate().timeIntervalSinceReferenceDate
 
-            assertFailsWith<JsWebViewContextDetachedException> { context.evaluateScript("42") }
+            val failure = assertFailsWith<JsWebViewContextDetachedException> { context.evaluateScript("42") }
+            assertEquals(context.id, failure.contextId)
 
             assertTrue(NSDate().timeIntervalSinceReferenceDate - started < 2.0, "A lost session must not wait for the RPC timeout")
             assertTrue(context.isClosed)

@@ -22,6 +22,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class JsWebViewContextProtocolTest {
@@ -441,6 +442,121 @@ class JsWebViewContextProtocolTest {
         }
 
     @Test
+    fun closingAfterReplyWhileDecodingNativeCallbackDoesNotCancelEventLoop() = assertCloseDuringNativeCallback(isPromise = false)
+
+    @Test
+    fun closingWithPendingRequestInPromiseExecutorDoesNotCancelEventLoop() = assertCloseDuringNativeCallback(isPromise = true)
+
+    private fun callbackWebView(onNestedRequest: FakeJsWebView.(String) -> Unit) =
+        FakeJsWebView { script ->
+            val id = requestIdRegex.find(script)?.groupValues?.get(1) ?: return@FakeJsWebView
+            when {
+                script.contains("""dispatch(["f",""") -> {
+                    onMessage("""["r",$id,["h",8589934593]]""")
+                }
+
+                script.contains("""dispatch(["p",""") -> {
+                    onMessage("""["p",0,["h",8589934594],["h",8589934595]]""")
+                    onMessage("""["r",$id,["h",12884901889]]""")
+                }
+
+                else -> {
+                    onNestedRequest(id)
+                }
+            }
+        }
+
+    private fun assertCloseDuringNativeCallback(isPromise: Boolean) =
+        runTest {
+            val eventLoop = JsEventLoop(coroutineContext)
+            lateinit var context: JsWebViewContext
+            val webView =
+                callbackWebView { id ->
+                    // Navigation can invalidate a document before a reply or between delivery and decoding.
+                    if (!isPromise) onMessage("""["r",$id,42]""")
+                    context.closeAsync()
+                }
+            context = testJsWebViewContext { webView }
+            context.core.eventLoop = eventLoop
+            try {
+                if (isPromise) {
+                    context.createPromise { _, _ -> context.evaluateScript("42").close() }
+                } else {
+                    context.createFunction { context.evaluateScript("42") }
+                    webView.onMessage("""["f",1,0,["h",0],[]]""")
+                }
+                testScheduler.runCurrent()
+
+                assertTrue(context.isClosed)
+                assertTrue(webView.isClosed)
+                withTimeout(1_000) { eventLoop.runAndComplete() }
+            } finally {
+                context.close()
+                eventLoop.cancel()
+            }
+        }
+
+    @Test
+    fun closeDuringCallbackPreservesAnAlreadyRecordedRendererFailure() =
+        runTest {
+            val eventLoop = JsEventLoop(coroutineContext)
+            val original = IllegalStateException("Renderer terminated")
+            lateinit var context: JsWebViewContext
+            val webView =
+                callbackWebView {
+                    // Close between recordCloseCause and takePendingRequests in onRendererTerminated.
+                    context.core.recordCloseCause(original)
+                    context.closeAsync()
+                }
+            context = testJsWebViewContext { webView }
+            context.use {
+                context.core.eventLoop = eventLoop
+                context.createFunction { context.evaluateScript("42") }
+                webView.onMessage("""["f",1,0,["h",0],[]]""")
+
+                withTimeout(1_000) { eventLoop.runAndComplete() }
+                assertTrue(context.isClosed)
+                context.invokeOnClose { assertSame(original, it) }
+            }
+        }
+
+    @Test
+    fun rendererLossDoesNotHideACallbackFailureWrappingTheCloseCause() =
+        runTest {
+            val loop = JsEventLoop(coroutineContext)
+            val webView = callbackWebView { error("Unexpected nested request") }
+            testJsWebViewContext { webView }.use { context ->
+                context.core.eventLoop = loop
+                val cause = IllegalStateException("Renderer failed")
+                context.createFunction {
+                    webView.rendererTermination.notifyTerminated(cause)
+                    throw IllegalStateException("Callback failed", cause)
+                }
+                webView.onMessage("""["f",1,0,["h",0],[]]""")
+                val failure = withTimeout(1_000) { assertFailsWith<IllegalStateException> { loop.runAndComplete() } }
+                assertEquals("Callback failed", failure.message)
+                assertSame(cause, failure.cause)
+            }
+        }
+
+    @Test
+    fun anUnrelatedCallbackFailureStillReachesTheLoopAfterClose() =
+        runTest {
+            val eventLoop = JsEventLoop(coroutineContext)
+            val webView = callbackWebView { error("Unexpected nested request") }
+            testJsWebViewContext { webView }.use { context ->
+                context.core.eventLoop = eventLoop
+                context.createFunction {
+                    context.closeAsync()
+                    error("callback failed")
+                }
+                webView.onMessage("""["f",1,0,["h",0],[]]""")
+                val failure = assertFailsWith<IllegalStateException> { withTimeout(1_000) { eventLoop.runAndComplete() } }
+                assertEquals("callback failed", failure.message)
+            }
+        }
+
+    @Test
     fun closingContextDiscardsQueuedReleasesWithoutFlushing() {
         val webView =
             FakeJsWebView { script ->
@@ -498,7 +614,8 @@ class JsWebViewContextProtocolTest {
             evaluated.await()
             context.close()
 
-            assertEquals(IllegalStateException::class, result.await().exceptionOrNull()?.let { it::class })
+            val failure = assertIs<JsContextClosedException>(result.await().exceptionOrNull())
+            assertEquals(context.id, failure.contextId)
             assertTrue(webView.isClosed)
         }
 
@@ -522,8 +639,9 @@ class JsWebViewContextProtocolTest {
             val closeJob = context.closeAsync()
 
             val failure = result.await().exceptionOrNull()
-            assertEquals(IllegalStateException::class, failure?.let { it::class })
-            assertEquals("JsContext is closed", failure?.message)
+            assertIs<JsContextClosedException>(failure)
+            assertEquals(context.id, failure.contextId)
+            assertEquals("JsContext is closed", failure.message)
             closeJob.join()
             assertTrue(closeJob.isCompleted)
         }

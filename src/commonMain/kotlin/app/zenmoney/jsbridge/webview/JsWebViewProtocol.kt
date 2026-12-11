@@ -1,6 +1,7 @@
 package app.zenmoney.jsbridge.webview
 
 import androidx.collection.IntIntMap
+import app.zenmoney.jsbridge.JsContextClosedException
 import app.zenmoney.jsbridge.expectJsonChar
 import app.zenmoney.jsbridge.expectJsonEnd
 import app.zenmoney.jsbridge.jsIsPromise
@@ -655,6 +656,7 @@ private fun buildJsWebViewRuntimeInstaller(): String =
         // their new native reference or restored strong entry must be rolled back.
         // Any successful post removes its handles, including those prepared by an outer call.
         const unpublishedHandles = new Set();
+        const contextClosedMessage = ${JsContextClosedException.MESSAGE.toJson()};
         let disposed = false;
         let finalizationRegistry = typeof FinalizationRegistry === "function"
             ? new FinalizationRegistry(handle => {
@@ -733,7 +735,7 @@ private fun buildJsWebViewRuntimeInstaller(): String =
                 ? appleChannel.postMessage.bind(appleChannel)
                 : null;
         function post(message) {
-            if (disposed) throw new Error("JsContext is closed");
+            if (disposed) throw new Error(contextClosedMessage);
             if (!sendToNative) throw new Error("JsWebView native bridge is not installed");
             if (hasAndroidChannel) sendToNative(message, sessionId);
             else sendToNative(message);
@@ -765,7 +767,7 @@ private fun buildJsWebViewRuntimeInstaller(): String =
         }
 
         function encode(value, handles) {
-            if (disposed) throw new Error("JsContext is closed");
+            if (disposed) throw new Error(contextClosedMessage);
             const valueType = typeof value;
             if (value === null || valueType !== "object" && valueType !== "function") {
                 const encoded = coreCodec.encode(value);
@@ -869,7 +871,7 @@ private fun buildJsWebViewRuntimeInstaller(): String =
                 case ${JsWebViewProtocolCode.COMMAND_CREATE_FUNCTION.toJson()}: {
                     const callbackId = command[1];
                     return encode(function (...args) {
-                        if (disposed) throw new Error("JsContext is closed");
+                        if (disposed) throw new Error(contextClosedMessage);
                         const thiz = this;
                         return new Promise((resolve, reject) => {
                             const jsCallbackId = nextJsCallbackId++;
@@ -965,7 +967,7 @@ private fun buildJsWebViewRuntimeInstaller(): String =
                 for (const callback of callbacks) {
                     try { callback(); } catch (_) {}
                 }
-                const error = new Error("JsContext is closed");
+                const error = new Error(contextClosedMessage);
                 for (const callback of pendingJsCallbacks.values()) callback.reject(error);
                 pendingJsCallbacks.clear();
                 objectByHandle.clear();

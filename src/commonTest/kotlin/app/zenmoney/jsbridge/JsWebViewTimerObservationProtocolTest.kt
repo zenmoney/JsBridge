@@ -25,12 +25,66 @@ import kotlin.test.assertTrue
 class JsWebViewTimerObservationProtocolTest {
     @Test
     fun aLostWebViewDuringTickDoesNotCancelOtherContextsOrTheirTimers() =
+        assertOtherTimersSurvive { context, webView ->
+            webView.detachOnNextRequest(context.id)
+        }
+
+    @Test
+    fun rendererLossDuringTickDoesNotCancelOtherTimers() =
+        assertOtherTimersSurvive { _, webView ->
+            webView.onNextRequest = { webView.rendererTermination.notifyTerminated(IllegalArgumentException("Renderer failed")) }
+        }
+
+    @Test
+    fun closingAfterDetachmentBeforeTickResumesDoesNotCancelOtherTimers() =
+        assertOtherTimersSurvive { context, webView ->
+            webView.onNextRequest = { onFailure ->
+                onFailure(JsWebViewContextDetachedException(context.id))
+                context.closeAsync()
+            }
+        }
+
+    @Test
+    fun detachingDuringNativeCallbackDoesNotCancelOtherTimers() =
+        assertOtherTimersSurvive { context, webView ->
+            jsScoped(context) {
+                context.globalThis["nativeCallback"] =
+                    JsFunction {
+                        webView.detachOnNextRequest(context.id)
+                        eval("42")
+                    }
+                eval("nativeCallback()")
+            }
+        }
+
+    @Test
+    fun closingWebViewDuringTickDoesNotCancelOtherContextsOrTheirTimers() =
+        assertOtherTimersSurvive { context, webView -> webView.onNextRequest = { context.closeAsync() } }
+
+    @Test
+    fun closingWebViewBeforeReturningASingletonDoesNotCancelOtherTimers() {
+        for (returnNull in listOf(false, true)) {
+            assertOtherTimersSurvive { context, _ ->
+                jsScoped(context) {
+                    context.globalThis["closeWebView"] =
+                        JsFunction {
+                            val result = if (returnNull) JsNull() else JsUndefined()
+                            context.close()
+                            result
+                        }
+                    eval("closeWebView()")
+                }
+            }
+        }
+    }
+
+    private fun assertOtherTimersSurvive(interruptWebView: (JsWebViewContext, TimerProtocolWebView) -> Unit) =
         runTest {
             withTimerWebView { context, eventLoop, webView ->
                 JsEngineContext().use { plugin ->
                     eventLoop.attachTo(plugin)
                     plugin.evaluateScript("globalThis.timerFinished = false; setTimeout(() => { timerFinished = true; }, 1)").close()
-                    webView.failNextRequestAsDetached = true
+                    interruptWebView(context, webView)
 
                     withTimeout(1_000) { eventLoop.run() }
 
@@ -662,9 +716,13 @@ private class TimerProtocolWebView(
     private var timerListenerId: String? = null
     var failTickExtraction = false
     var failNextEvaluation = false
-    var failNextRequestAsDetached = false
+    var onNextRequest: (((Throwable) -> Unit) -> Unit)? = null
     var failedEvaluations = 0
         private set
+
+    fun detachOnNextRequest(contextId: Int) {
+        onNextRequest = { onFailure -> onFailure(JsWebViewContextDetachedException(contextId)) }
+    }
 
     fun receiveMessage(message: String) {
         RESULT.find(message)?.let {
@@ -718,12 +776,12 @@ private class TimerProtocolWebView(
         onFailure: (Throwable) -> Unit,
     ) {
         if (CALLBACK_REPLY.containsMatchIn(script)) callbackReplyAcknowledgements++
-        if (failNextRequestAsDetached) {
-            failNextRequestAsDetached = false
-            onFailure(JsWebViewContextDetachedException())
-        } else {
-            evaluateJavaScript(script)
+        onNextRequest?.let {
+            onNextRequest = null
+            it(onFailure)
+            return
         }
+        evaluateJavaScript(script)
     }
 
     private companion object {

@@ -30,8 +30,10 @@ class JsWebViewContextTimeoutException internal constructor(
  * This does not imply that the page or its JavaScript execution context was destroyed.
  * The detached [JsWebViewContext] is closed before its blocking request throws this exception.
  */
-class JsWebViewContextDetachedException internal constructor() :
-    IllegalStateException("JsWebView context is detached from its JavaScript bridge session")
+class JsWebViewContextDetachedException internal constructor(
+    /** The [JsContext.id] of the detached session. */
+    val contextId: Int,
+) : IllegalStateException("JsWebView context is detached from its JavaScript bridge session")
 
 /** WebKit failed to deliver a native evaluation result. The bridge reply, when available, carries the actual JS value. */
 class JsWebViewContextNativeEvaluationException internal constructor(

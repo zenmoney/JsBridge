@@ -1,6 +1,7 @@
 package app.zenmoney.jsbridge
 
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
@@ -225,11 +226,13 @@ class JsValueReferenceTest {
     fun closingOwnerContextInvalidatesOutstandingReferences() {
         val owner = JsContext()
         val representedValue = owner.createObject()
-        val reference = owner.core.valueReferences.createReference(representedValue, immediateDispatcher)
+        val store = owner.valueReferences
+        val reference = store.createReference(representedValue, immediateDispatcher)
 
         owner.close()
 
         assertTrue(representedValue.isClosed)
+        assertEquals(owner.id, assertFailsWith<JsContextClosedException> { store.resolve(reference) }.contextId)
         assertFailsWith<IllegalStateException> { reference.retain() }
         reference.release()
     }

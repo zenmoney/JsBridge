@@ -13,6 +13,15 @@ import kotlin.test.assertIs
 
 class JsEngineValueConversionTest {
     @Test
+    fun closedContextReportsItsIdForScriptsAndCachedConstructors() {
+        val context = JsEngineContext()
+        context.close()
+
+        assertEquals(context.id, assertFailsWith<JsContextClosedException> { context.evaluateScript("1") }.contextId)
+        assertEquals(context.id, assertFailsWith<JsContextClosedException> { context.createDate(0) }.contextId)
+    }
+
+    @Test
     fun promiseCallbacksWorkWithoutGlobalPromise() =
         runTest {
             JsEngineContext().use { context ->

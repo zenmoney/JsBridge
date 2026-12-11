@@ -9,6 +9,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.completeWith
+import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
@@ -370,6 +371,25 @@ class JsPlainValueState internal constructor() {
 @OptIn(ExperimentalAtomicApi::class)
 private val index = AtomicInt(0)
 
+internal class JsContextClosedException(
+    val contextId: Int,
+) : IllegalStateException(MESSAGE) {
+    companion object {
+        const val MESSAGE = "JsContext is closed"
+    }
+}
+
+// Only the affected context stops processing callbacks when it closes during a shared event-loop turn.
+internal inline fun <T> JsContext.runIfOpen(block: () -> T): T? {
+    if (isClosed) return null
+    return try {
+        block()
+    } catch (e: Throwable) {
+        if (!core.isCloseOrDetachException(e)) throw e
+        null
+    }
+}
+
 internal class JsContextCore(
     private val context: JsContext,
 ) {
@@ -387,6 +407,8 @@ internal class JsContextCore(
     @Suppress("PropertyName")
     internal var _scope: JsScope? = JsScope().also { it._context = context }
     var scopeValuesPool: MutableList<ArrayList<AutoCloseable>>? = arrayListOf()
+
+    @Volatile
     var eventLoop: JsEventLoop? = null
 
     private val state = AtomicInt(STATE_ACTIVE)
@@ -412,7 +434,7 @@ internal class JsContextCore(
 
     val valueReferences: JsValueReferenceStore
         get() {
-            check(!isClosed) { "JsContext is already closed" }
+            checkOpen()
             return _valueReferences ?: JsValueReferenceStore(context).also { _valueReferences = it }
         }
 
@@ -420,7 +442,7 @@ internal class JsContextCore(
         get() = state.load() != STATE_ACTIVE
 
     fun checkOpen() {
-        if (isClosed) throw closeCause ?: IllegalStateException("JsContext is already closed")
+        if (isClosed) throw closeCause ?: JsContextClosedException(id)
     }
 
     // A native call can re-enter JS or close the context. Never publish a result after close.
@@ -451,10 +473,23 @@ internal class JsContextCore(
         return completion
     }
 
+    fun isCloseOrDetachException(error: Throwable): Boolean {
+        if (error is JsContextClosedException) return error.contextId == id
+        if (!isClosed) return false
+        val cause = closeCause
+        if (error is JsWebViewContextDetachedException) {
+            // An explicit close may win after the detach reply but before the waiting thread handles it.
+            return error.contextId == id && (cause == null || cause is JsWebViewContextDetachedException)
+        }
+        if (cause == null) return false
+        // JVM coroutine stack-trace recovery can copy the exception with the original as its cause.
+        return error === cause || (error.cause === cause && error::class == cause::class && error.message == cause.message)
+    }
+
     val scope: JsScope
         get() {
-            check(!isClosed) { "JsContext is already closed" }
-            return checkNotNull(_scope) { "JsContext is already closed" }
+            checkOpen()
+            return _scope ?: throw JsContextClosedException(id)
         }
 
     fun invokeOnClose(handler: (Throwable?) -> Unit): DisposableHandle {

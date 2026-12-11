@@ -19,6 +19,37 @@ import kotlin.time.TestTimeSource
 
 class JsWebViewRequestFailureTest {
     @Test
+    fun pendingRequestKeepsDiagnosticsFromTheNestedFailure() {
+        for (timeout in listOf(false, true)) {
+            val clock = TestTimeSource()
+            lateinit var context: JsWebViewContext
+            lateinit var nested: IllegalStateException
+            val webView =
+                FailureReportingWebView { script, onFailure ->
+                    if (script.contains("""dispatch(["w",""")) {
+                        nested = assertFailsWith<IllegalStateException> { jsScoped(context) { context.globalThis["value"] } }
+                    } else if (timeout) {
+                        clock += 10_000.milliseconds
+                    } else {
+                        onFailure(JsWebViewContextNativeEvaluationException("WKErrorDomain", 4, false))
+                    }
+                }
+            context = testJsWebViewContext(clock) { webView }
+            context.use {
+                val outer = assertFailsWith<IllegalStateException> { context.evaluateScript("42") }
+                assertSame(nested, outer)
+                val diagnostics =
+                    if (timeout) {
+                        assertIs<JsWebViewContextTimeoutException>(outer).diagnostics
+                    } else {
+                        assertIs<JsWebViewContextNativeEvaluationException>(outer).diagnostics
+                    }
+                assertEquals(2, assertNotNull(diagnostics).requestId)
+            }
+        }
+    }
+
+    @Test
     fun nestedRequestsEachReportTheirOwnRuntimeInstallationTimeout() {
         val clock = TestTimeSource()
         val webView = FailureReportingWebView { _, _ -> error("Submitted before runtime installation") }
@@ -744,9 +775,10 @@ class JsWebViewRequestFailureTest {
 
     @Test
     fun detachedSessionClosesOnlyTheContextWhoseRequestFailed() {
-        val failure = JsWebViewContextDetachedException()
+        lateinit var failure: JsWebViewContextDetachedException
         val webView = FailureReportingWebView { _, onFailure -> onFailure(failure) }
         val context = createContext(webView)
+        failure = JsWebViewContextDetachedException(context.id)
         try {
             assertSame(failure, assertFailsWith<JsWebViewContextDetachedException> { context.evaluateScript("42") })
             assertObservedFailure(context, failure)
@@ -760,13 +792,15 @@ class JsWebViewRequestFailureTest {
     @Test
     fun lateNativeFailureCannotReplaceACompletedReplyOrCloseItsContext() {
         var answer = 42
+        lateinit var context: JsWebViewContext
         val webView =
             FailureReportingWebView { script, onFailure ->
                 reply(script, answer++)
                 onFailure(IllegalStateException("Late native execution failure"))
-                onFailure(JsWebViewContextDetachedException())
+                onFailure(JsWebViewContextDetachedException(context.id))
             }
-        createContext(webView).use { context ->
+        context = createContext(webView)
+        context.use {
             assertEquals(42, context.evaluateScript("42").use { it.int })
             assertFalse(context.isClosed)
             assertEquals(43, context.evaluateScript("43").use { it.int })

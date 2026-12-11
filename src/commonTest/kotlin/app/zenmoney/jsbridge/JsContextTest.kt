@@ -227,9 +227,9 @@ abstract class JsContextTest {
 
             val closeJob = context.closeAsync()
 
-            val failure = result.await().exceptionOrNull()
-            assertEquals(IllegalStateException::class, failure?.let { it::class })
-            assertEquals("JsContext is closed", failure?.message)
+            val failure = assertIs<JsContextClosedException>(result.await().exceptionOrNull())
+            assertEquals(context.id, failure.contextId)
+            assertEquals("JsContext is closed", failure.message)
             closeJob.join()
             eventLoop.cancel()
             eventLoop.run()
@@ -2239,6 +2239,21 @@ abstract class JsContextTest {
             } finally {
                 attachedContext.close()
             }
+        }
+
+    @Test
+    fun attachingClosedContextReportsItsIdOrOriginalFailure() =
+        runTest {
+            val eventLoop = JsEventLoop(coroutineContext)
+            context.close()
+            val closed = assertFailsWith<JsContextClosedException> { eventLoop.attachTo(context) }
+            assertEquals(context.id, closed.contextId)
+
+            val original = IllegalArgumentException("Context failed")
+            val other = createContext()
+            other.core.closeWithCause(original)
+            assertSame(original, assertFails { eventLoop.attachTo(other) })
+            eventLoop.runAndComplete()
         }
 
     @Test

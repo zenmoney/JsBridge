@@ -267,7 +267,8 @@ class JsValueReferenceStore internal constructor(
     }
 
     private fun checkActive() {
-        check(!isClosed && !context.isClosed) { "JsValueReferenceStore is closed" }
+        context.core.checkOpen()
+        check(!isClosed) { "JsValueReferenceStore is closed" }
     }
 }
 

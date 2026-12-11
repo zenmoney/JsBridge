@@ -169,7 +169,7 @@ class JsNativeValueOwnershipJvmTest : JsV8ContextCloseTest() {
                                 """.trimIndent(),
                             ),
                         )
-                    assertFailsWith<IllegalStateException>(property) { bytes.toByteArray() }
+                    assertFailsWith<JsContextClosedException>(property) { bytes.toByteArray() }
                 }
             }
         }
