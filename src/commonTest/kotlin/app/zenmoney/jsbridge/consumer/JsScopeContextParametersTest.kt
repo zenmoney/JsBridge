@@ -67,7 +67,11 @@ class JsScopeContextParametersTest {
     @Test
     fun operationsWorkWithOnlyAContextParameterAndCloseWithTheirScope() {
         JsContext().use { context ->
-            val values = JsScope(context).use { scope -> with(scope) { exerciseOperations() } }
+            val scope = JsScope(context)
+            assertFalse(scope.isClosed)
+            val values = scope.use { with(it) { exerciseOperations() } }
+            assertTrue(scope.isClosed)
+            assertFalse(context.isClosed)
             values.forEach { assertTrue(it.isClosed) }
         }
     }

@@ -25,7 +25,7 @@ internal class JsValueCore(
         get() = checkNotNull(scope) { "JsValue is already closed" }.context
 
     fun close(value: JsValue): Boolean {
-        if (value.isSingleton() && scope?._context?.isClosed == false) {
+        if (value.isSingleton() && scope?.isClosed == false) {
             return false
         }
         scope?._context?.closeValue(value)
@@ -71,7 +71,7 @@ fun JsValue.toPlainValue(): Any? = context.core.toPlainValue(this)
 
 /** Whether this value or its owning context is closed. Runtime cleanup may still be pending. */
 val JsValue.isClosed: Boolean
-    get() = core.scope?._context?.isClosed != false
+    get() = core.scope?.isClosed != false
 
 val JsValue.isScoped: Boolean
     get() =

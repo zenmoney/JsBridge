@@ -149,21 +149,25 @@ abstract class JsContextTest {
         runTest {
             val eventLoop = JsEventLoop(coroutineContext).apply { attachTo(context) }
             val value = JsObject(context)
-            val scopedValue = JsScope(context).run { JsObject() }
+            val scope = JsScope(context)
+            val scopedValue = scope.run { JsObject() }
             val escapedValue = jsScoped(context) { JsObject().escape() }
             val explicitlyClosed = JsObject(context).also { it.close() }
             val values = listOf(value, scopedValue, escapedValue, context.globalThis, context.NULL, context.UNDEFINED)
+            assertFalse(scope.isClosed)
             values.forEach { assertFalse(it.isClosed) }
             assertTrue(explicitlyClosed.isClosed)
 
             val closeJob = context.closeAsync()
 
             assertFalse(closeJob.isCompleted)
+            assertTrue(scope.isClosed)
             values.forEach {
                 assertTrue(it.isClosed)
                 assertTrue(it.core.scope != null)
             }
             closeJob.join()
+            assertTrue(scope.isClosed)
             values.forEach { assertNull(it.core.scope) }
             eventLoop.runAndComplete()
         }

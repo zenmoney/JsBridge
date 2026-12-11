@@ -88,6 +88,10 @@ open class JsScope internal constructor(
     }
 }
 
+/** Whether this scope or its context is closed. Safe to read while context cleanup is pending and after it finishes. */
+val JsScope.isClosed: Boolean
+    get() = _context?.isClosed != false
+
 inline fun <T> jsScoped(
     context: JsContext,
     block: JsScope.() -> T,
