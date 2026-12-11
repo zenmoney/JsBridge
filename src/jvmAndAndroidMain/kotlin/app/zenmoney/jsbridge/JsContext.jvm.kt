@@ -1,5 +1,6 @@
 package app.zenmoney.jsbridge
 
+import com.caoccao.javet.enums.V8ValueInternalType
 import com.caoccao.javet.enums.V8ValueType
 import com.caoccao.javet.interop.V8Host
 import com.caoccao.javet.interop.V8Runtime
@@ -22,6 +23,7 @@ import com.caoccao.javet.values.reference.V8ValueFunction
 import com.caoccao.javet.values.reference.V8ValueIntegerObject
 import com.caoccao.javet.values.reference.V8ValueObject
 import com.caoccao.javet.values.reference.V8ValuePromise
+import com.caoccao.javet.values.reference.V8ValueProxy
 import com.caoccao.javet.values.reference.V8ValueStringObject
 import com.caoccao.javet.values.reference.V8ValueTypedArray
 import kotlinx.coroutines.DisposableHandle
@@ -132,7 +134,7 @@ actual class JsEngineContext :
     private var callbackContextIndex = 0
     private var callbackContextHandles = LongArray(10) { 0 }
 
-    private val callFunction: JsFunction =
+    private val callFunction: JsFunctionImpl =
         evaluateScript(
             """
             (function () {
@@ -149,7 +151,7 @@ actual class JsEngineContext :
                 }
             })
             """.trimIndent(),
-        ) as JsFunction
+        ) as JsFunctionImpl
     private val callFunctionAsConstructor: JsFunction =
         evaluateScript(
             """
@@ -194,11 +196,11 @@ actual class JsEngineContext :
     ): JsValue =
         core.withNativeCall {
             val v8Value: V8Value =
-                (callFunction as JsFunctionImpl).v8Function.call(
+                (callFunction.v8Value as V8ValueFunction).call(
                     v8Runtime.globalObject,
                     *Array(args.size + 2) {
                         when (it) {
-                            0 -> (f as JsFunctionImpl).v8Function
+                            0 -> (f as JsFunctionImpl).v8Value
                             1 -> (thiz as JsValueImpl).v8Value
                             else -> (args[it - 2] as JsValueImpl).v8Value
                         }
@@ -410,6 +412,16 @@ actual class JsEngineContext :
             throw e
         }
 
+    private fun V8Value.isCallable(): Boolean =
+        this is V8ValueFunction || (this is V8ValueProxy && hasInternalType(V8ValueInternalType.Function))
+
+    private fun wrapObject(value: V8ValueObject): JsObject =
+        when {
+            value.isCallable() -> JsFunctionImpl(this, value)
+            value is V8ValuePromise || value.get<V8Value>("then").use { it.isCallable() } -> JsPromiseImpl(this, value)
+            else -> JsObjectImpl(this, value)
+        }
+
     private fun wrapNativeValue(value: V8Value): JsValue {
         if (value.v8Runtime != v8Runtime) {
             throw IllegalArgumentException("value runtime must match the JsContext runtime")
@@ -420,12 +432,12 @@ actual class JsEngineContext :
         if (value is V8ValueUndefined) {
             return UNDEFINED
         }
-        if (value is V8ValueObject &&
-            value !== (globalThis as JsValueImpl).v8Value &&
-            value.strictEquals((globalThis as JsValueImpl).v8Value)
-        ) {
-            value.closeQuietly()
-            return globalThis
+        if (value is V8ValueObject) {
+            val global = (globalThis as JsValueImpl).v8Value
+            if (value !== global && value.strictEquals(global)) {
+                value.closeQuietly()
+                return globalThis
+            }
         }
         return when (value) {
             is V8ValueBoolean -> {
@@ -475,7 +487,7 @@ actual class JsEngineContext :
                 if (value.type == V8ValueType.Uint8Array) {
                     JsUint8ArrayImpl(this, value)
                 } else {
-                    JsObjectImpl(this, value)
+                    wrapObject(value)
                 }
             }
 
@@ -483,20 +495,8 @@ actual class JsEngineContext :
                 JsArrayImpl(this, value)
             }
 
-            is V8ValueFunction -> {
-                JsFunctionImpl(this, value)
-            }
-
-            is V8ValuePromise -> {
-                JsPromiseImpl(this, value)
-            }
-
             is V8ValueObject -> {
-                if (value.has("then") && value.get<V8Value>("then").use { it is V8ValueFunction }) {
-                    JsPromiseImpl(this, value)
-                } else {
-                    JsObjectImpl(this, value)
-                }
+                wrapObject(value)
             }
 
             else -> {

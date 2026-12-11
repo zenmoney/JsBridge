@@ -11,12 +11,41 @@ class JsNativeValueOwnershipJvmTest : JsV8ContextCloseTest() {
     override fun isRuntimeClosed(context: JsEngineContext): Boolean = context.v8Runtime.isClosed
 
     @Test
+    fun releasesNativeHandlesWhenThenIsACallableProxy() {
+        JsEngineContext().use { context ->
+            val baseline = context.v8Runtime.referenceCount
+            jsScoped(context) {
+                val proxy =
+                    eval(
+                        """
+                        new Proxy({}, {
+                            has() { throw new Error('unexpected has'); },
+                            get(_, key) { if (key === 'then') return new Proxy(r => r(42), {}); }
+                        })
+                        """.trimIndent(),
+                    )
+                assertIs<JsPromise>(proxy)
+                val then = assertIs<JsFunction>(proxy["then"])
+                var result = 0
+                val resolve =
+                    JsFunction {
+                        result = it.single().int
+                        JsUndefined()
+                    }
+                then(resolve)
+                assertEquals(42, result)
+            }
+            assertEquals(baseline, context.v8Runtime.referenceCount)
+        }
+    }
+
+    @Test
     fun failedObjectClassificationReleasesIncomingNativeValues() {
         JsEngineContext().use { context ->
             val baseline = context.v8Runtime.referenceCount
             for (script in listOf(
                 "({get then(){throw new Error('getter failed')}})",
-                "new Proxy({}, {has(){throw new Error('has failed')}})",
+                "new Proxy({}, {get(){throw new Error('get failed')}})",
             )) {
                 repeat(25) {
                     assertFailsWith<Exception> { context.evaluateScript(script).close() }

@@ -1,6 +1,8 @@
 package app.zenmoney.jsbridge
 
 import kotlinx.cinterop.BetaInteropApi
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import platform.Foundation.NSDate
 import platform.Foundation.create
 import kotlin.test.Test
@@ -10,6 +12,38 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 
 class JsEngineValueConversionTest {
+    @Test
+    fun promiseCallbacksWorkWithoutGlobalPromise() =
+        runTest {
+            JsEngineContext().use { context ->
+                val loop = JsEventLoop(coroutineContext).apply { attachTo(context) }
+                try {
+                    jsScoped(context) {
+                        context.globalThis["Promise"] = JsUndefined()
+                        withTimeout(1_000) {
+                            assertEquals(42, JsPromise { JsNumber(42) }.await().int)
+                            val rejected = JsPromise { error("producer failed") }
+                            assertEquals("producer failed", assertFailsWith<JsException> { rejected.await() }.message)
+                            loop.runAndComplete()
+                        }
+                    }
+                } finally {
+                    loop.cancel()
+                }
+            }
+        }
+
+    @Test
+    fun callableProxyDoesNotRequirePrototypeAccess() {
+        JsEngineContext().use { context ->
+            jsScoped(context) {
+                val function = eval("new Proxy(() => 42, { getPrototypeOf() { throw new Error('private prototype'); } })")
+                assertIs<JsFunction>(function)
+                assertEquals(42, function().int)
+            }
+        }
+    }
+
     @Test
     fun boxedBooleansPreserveTheirPrimitiveValues() {
         JsEngineContext().use { context ->

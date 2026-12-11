@@ -134,20 +134,20 @@ actual class JsEngineContext :
     private var jsTypeOf: JSValue? =
         jsContext.evaluateScript(
             """
-            (function (value) {
-                if (value instanceof Boolean) {
-                    return 'boolean';
-                } else if (value instanceof Number) {
-                    return 'number';
-                } else if (value instanceof String) {
-                    return 'string';
-                } else if (value instanceof Uint8Array) {
-                    return 'Uint8Array';
-                } else if (value instanceof Promise || typeof value === 'object' && value && typeof value.then === 'function') {
-                    return 'Promise';
+            (isPromise => value => {
+                if (typeof value !== 'object') return typeof value;
+                try {
+                    if (value instanceof Uint8Array) return 'Uint8Array';
+                    if (value instanceof Boolean) return 'boolean';
+                    if (value instanceof Number) return 'number';
+                    if (value instanceof String) return 'string';
+                } catch (error) {
+                    if (isPromise(value)) return 'Promise';
+                    throw error;
                 }
+                if (isPromise(value)) return 'Promise';
                 return typeof value;
-            })
+            })($jsIsPromise)
             """.trimIndent(),
         )!!
     private var jsUint8Array: JSValue? = jsContext.evaluateScript("Uint8Array")!!
@@ -445,26 +445,26 @@ actual class JsEngineContext :
                         globalThis
                     }
 
-                    value.isDate -> {
-                        JsDateImpl(this, value)
-                    }
-
                     value.isArray -> {
                         JsArrayImpl(this, value)
+                    }
+
+                    value.isDate -> {
+                        JsDateImpl(this, value)
                     }
 
                     else -> {
                         val typeValue = jsTypeOf.checkNotNull().callWithArguments(listOf(value))
                         throwExceptionIfNeeded()
-                        val type = typeValue!!.toString()
+                        val type = typeValue!!.toString_()
                         when {
+                            type == "Promise" -> JsPromiseImpl(this, value)
                             type == "boolean" -> JsBooleanObjectImpl(this, value, getBooleanObjectValue(value))
                             type == "number" -> JsNumberObjectImpl(this, value)
                             type == "bigint" -> createBigIntNumber(value)
                             type == "string" -> JsStringObjectImpl(this, value)
                             type == "function" -> JsFunctionImpl(this, value)
                             type == "Uint8Array" -> JsUint8ArrayImpl(this, value)
-                            type == "Promise" -> JsPromiseImpl(this, value)
                             value.isObject -> JsObjectImpl(this, value)
                             else -> TODO()
                         }

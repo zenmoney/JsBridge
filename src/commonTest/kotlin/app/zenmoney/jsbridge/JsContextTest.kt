@@ -977,6 +977,36 @@ abstract class JsContextTest {
         }
 
     @Test
+    fun specializedThenablesKeepTheirTypeAndRemainAwaitable() =
+        runTestWithEventLoop {
+            jsScoped(context) {
+                fun thenable(expression: String) = eval("Object.assign($expression, { then(resolve) { resolve(42); } })")
+
+                assertEquals(42, assertIs<JsFunction>(thenable("() => 0")).await().int)
+                assertEquals(42, assertIs<JsArray>(thenable("[]")).await().int)
+                assertEquals(42, assertIs<JsUint8Array>(thenable("new Uint8Array(1)")).await().int)
+                assertEquals(42, assertIs<JsBooleanObject>(thenable("new Boolean(true)")).await().int)
+                assertEquals(42, assertIs<JsNumberObject>(thenable("new Number(1)")).await().int)
+                assertEquals(42, assertIs<JsStringObject>(thenable("new String('a')")).await().int)
+                assertIs<JsDate>(thenable("new Date()"))
+                assertEquals(42, assertIs<JsPromise>(thenable("{}")).await().int)
+                assertIs<JsPromise>(eval("Object.assign(Promise.resolve(42), { then: null })"))
+            }
+        }
+
+    @Test
+    fun callableThenKeepsItsTypeWhenItIsItselfThenable() =
+        runTestWithEventLoop {
+            jsScoped(context) {
+                val then = eval("resolve => resolve(42)") as JsFunction
+                then["then"] = eval("resolve => resolve(1)")
+                val alias: JsFunction = JsValueAlias(then)
+                val value = JsObject().apply { this["then"] = alias }
+                assertEquals(42, value.await().int)
+            }
+        }
+
+    @Test
     fun ignoresSubsequentThenableCompletions() =
         runTestWithEventLoop {
             val thenable =

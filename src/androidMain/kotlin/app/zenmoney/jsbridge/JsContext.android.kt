@@ -148,6 +148,25 @@ actual class JsEngineContext :
             """.trimIndent(),
         ) as V8Function
 
+    private val jsTypeOf: V8Function =
+        v8Runtime.executeScript(
+            """
+            (isPromise => function () {
+                try {
+                    if (this instanceof Date) return 'date';
+                    if (this instanceof Boolean) return 'boolean';
+                    if (this instanceof Number) return 'number';
+                    if (this instanceof String) return 'string';
+                } catch (error) {
+                    if (isPromise(this)) return 'Promise';
+                    throw error;
+                }
+                if (isPromise(this)) return 'Promise';
+                return typeof this;
+            })($jsIsPromise)
+            """.trimIndent(),
+        ) as V8Function
+
     private val callFunction: JsFunction =
         evaluateScript(
             """
@@ -188,26 +207,6 @@ actual class JsEngineContext :
             """
             (function () {
                 return this.getTime();
-            })
-            """.trimIndent(),
-        ) as V8Function
-    private val jsTypeOf: V8Function =
-        v8Runtime.executeScript(
-            """
-            (function () {
-                const value = this;
-                if (value instanceof Boolean) {
-                    return 'boolean';
-                } else if (value instanceof Date) {
-                    return 'date';
-                } else if (value instanceof Number) {
-                    return 'number';
-                } else if (value instanceof String) {
-                    return 'string';
-                } else if (value instanceof Promise || typeof value === 'object' && value && typeof value.then === 'function') {
-                    return 'Promise';
-                }
-                return typeof value;
             })
             """.trimIndent(),
         ) as V8Function
@@ -498,32 +497,20 @@ actual class JsEngineContext :
                 JsStringImpl(this, value)
             }
 
+            is V8Function -> {
+                JsFunctionImpl(this, value)
+            }
+
             is V8TypedArray -> {
-                if (value.type == V8TypedArray.UNSIGNED_INT_8_ARRAY) {
-                    JsUint8ArrayImpl(this, value)
-                } else {
-                    JsObjectImpl(this, value)
-                }
+                if (value.type == V8TypedArray.UNSIGNED_INT_8_ARRAY) JsUint8ArrayImpl(this, value) else wrapObject(value)
             }
 
             is V8Array -> {
                 JsArrayImpl(this, value)
             }
 
-            is V8Function -> {
-                JsFunctionImpl(this, value)
-            }
-
             is V8Object -> {
-                val type = jsTypeOf.call(value, null) as String
-                when (type) {
-                    "boolean" -> JsBooleanObjectImpl(this, value)
-                    "date" -> JsDateImpl(this, value)
-                    "number" -> JsNumberObjectImpl(this, value)
-                    "string" -> JsStringObjectImpl(this, value)
-                    "Promise" -> JsPromiseImpl(this, value)
-                    else -> JsObjectImpl(this, value)
-                }
+                wrapObject(value)
             }
 
             else -> {
@@ -531,6 +518,16 @@ actual class JsEngineContext :
             }
         }.also { registerValue(it) }
     }
+
+    private fun wrapObject(value: V8Object): JsObject =
+        when (jsTypeOf.call(value, null)) {
+            "boolean" -> JsBooleanObjectImpl(this, value)
+            "date" -> JsDateImpl(this, value)
+            "number" -> JsNumberObjectImpl(this, value)
+            "string" -> JsStringObjectImpl(this, value)
+            "Promise" -> JsPromiseImpl(this, value)
+            else -> JsObjectImpl(this, value)
+        }
 
     actual override fun <T : JsValue> createValueAlias(value: T): T =
         core.withNativeCall {

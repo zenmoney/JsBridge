@@ -51,6 +51,21 @@ class JsEngineContextTest : JsContextTest() {
     }
 
     @Test
+    fun internalArraysAndFunctionsDoNotReadThenDuringConversion() {
+        jsScoped(context) {
+            eval(
+                """
+                for (const prototype of [Array.prototype, Function.prototype]) {
+                    Object.defineProperty(prototype, 'then', { get() { throw new Error('unexpected then read'); } });
+                }
+                """.trimIndent(),
+            )
+            assertEquals(42, (eval("() => 42") as JsFunction)().int)
+            assertIs<JsArray>(eval("[]"))
+        }
+    }
+
+    @Test
     fun queuedCallbacksDoNotReenterRegistrationWithEagerDispatcher() =
         runTest(UnconfinedTestDispatcher()) {
             val eventLoop = JsEventLoop(coroutineContext).apply { attachTo(context) }

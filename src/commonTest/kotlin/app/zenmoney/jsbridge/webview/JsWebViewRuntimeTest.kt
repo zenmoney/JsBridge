@@ -406,6 +406,32 @@ class JsWebViewRuntimeTest {
     }
 
     @Test
+    fun throwingPromiseGetterDoesNotPreventRuntimeInstallationOrThenableDetection() {
+        assertEquals(
+            "ok",
+            evaluateRuntime(
+                """
+                const bridge = $JS_WEB_VIEW_BRIDGE;
+                bridge.dispatch(["w", "21 * 2"], 1);
+                check(messages.pop()[2] === 42, "ordinary evaluation must still work");
+                bridge.dispatch(["w", "({ then(resolve) { resolve(42); } })"], 2);
+                const [tag, request, value] = messages.pop();
+                check(tag === "r" && request === 2 && value[0] === "h", "missing thenable handle");
+                check(Math.floor(value[1] / 4294967296) === ${JsWebViewProtocolHandleType.PROMISE.code}, "expected promise");
+                return "ok";
+                """.trimIndent(),
+                beforeRuntime =
+                    """
+                    Object.defineProperty(globalThis, "Promise", {
+                        configurable: true,
+                        get() { throw new Error("blocked Promise"); }
+                    });
+                    """.trimIndent(),
+            ),
+        )
+    }
+
+    @Test
     fun failedCallbackEncodingAndPostingRollBackPendingCallbacksAndHandles() {
         assertEquals(
             "ok",

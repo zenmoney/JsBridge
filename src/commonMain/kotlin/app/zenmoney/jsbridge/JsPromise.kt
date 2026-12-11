@@ -10,6 +10,19 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 
 expect sealed interface JsPromise : JsObject
 
+// A page can block access to the constructor, and a proxy can deny prototype access.
+internal val jsIsPromise =
+    """
+    (() => {
+        let PromiseConstructor;
+        try { PromiseConstructor = globalThis.Promise; } catch (_) {}
+        return value => {
+            try { if (PromiseConstructor && value instanceof PromiseConstructor) return true; } catch (_) {}
+            return typeof value.then === "function";
+        };
+    })()
+    """.trimIndent()
+
 internal fun JsPromise(
     context: JsContext,
     executor: JsScope.(

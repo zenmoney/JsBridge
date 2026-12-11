@@ -3,6 +3,7 @@ package app.zenmoney.jsbridge.webview
 import androidx.collection.IntIntMap
 import app.zenmoney.jsbridge.expectJsonChar
 import app.zenmoney.jsbridge.expectJsonEnd
+import app.zenmoney.jsbridge.jsIsPromise
 import app.zenmoney.jsbridge.peekJsonChar
 import app.zenmoney.jsbridge.serialization.ExpressionValueCodec
 import app.zenmoney.jsbridge.serialization.ExpressionValueTag
@@ -645,6 +646,7 @@ private fun buildJsWebViewRuntimeInstaller(): String =
         let wrapScript = ($jsWebViewAcornScriptWrapperSource);
         const objectByHandle = new Map();
         const handleByObject = new WeakMap();
+        const isPromise = $jsIsPromise;
         // Native wrappers share one reference; callbacks add temporary references to the same count.
         const refCountByHandle = new Map();
         const pendingJsCallbacks = new Map();
@@ -796,18 +798,19 @@ private fun buildJsWebViewRuntimeInstaller(): String =
         }
 
         function typeOf(value) {
+            if (typeof value === "function") return ${JsWebViewProtocolHandleType.FUNCTION.code};
             try {
+                if (Array.isArray(value)) return ${JsWebViewProtocolHandleType.ARRAY.code};
+                if (value instanceof Uint8Array) return ${JsWebViewProtocolHandleType.UINT8_ARRAY.code};
+                if (value instanceof Date) return ${JsWebViewProtocolHandleType.DATE.code};
                 if (value instanceof Boolean) return ${JsWebViewProtocolHandleType.BOOLEAN_OBJECT.code};
                 if (value instanceof Number) return ${JsWebViewProtocolHandleType.NUMBER_OBJECT.code};
                 if (value instanceof String) return ${JsWebViewProtocolHandleType.STRING_OBJECT.code};
                 if (value instanceof Error) return ${JsWebViewProtocolHandleType.ERROR.code};
-                if (value instanceof Date) return ${JsWebViewProtocolHandleType.DATE.code};
-                if (value instanceof Uint8Array) return ${JsWebViewProtocolHandleType.UINT8_ARRAY.code};
-                if (value instanceof Promise || typeof value === "object" && value && typeof value.then === "function") {
-                    return ${JsWebViewProtocolHandleType.PROMISE.code};
-                }
-                if (Array.isArray(value)) return ${JsWebViewProtocolHandleType.ARRAY.code};
-                if (typeof value === "function") return ${JsWebViewProtocolHandleType.FUNCTION.code};
+            } catch (_) {
+            }
+            try {
+                if (isPromise(value)) return ${JsWebViewProtocolHandleType.PROMISE.code};
             } catch (_) {
             }
             return ${JsWebViewProtocolHandleType.OBJECT.code};
