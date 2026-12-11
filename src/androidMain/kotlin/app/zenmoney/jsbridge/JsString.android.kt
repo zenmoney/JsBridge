@@ -28,6 +28,4 @@ internal class JsStringObjectImpl(
     context: JsContext,
     v8Value: V8Object,
 ) : JsObjectImpl(context, v8Value),
-    JsStringObject {
-    override fun toString(): String = v8Value.toString()
-}
+    JsStringObject

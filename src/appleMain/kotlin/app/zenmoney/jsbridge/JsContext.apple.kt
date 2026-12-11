@@ -355,7 +355,7 @@ actual class JsEngineContext :
                 it[0] as JsFunction,
                 it[1] as JsFunction,
             )
-            context.UNDEFINED
+            UNDEFINED
         }.use {
             JsPromiseImpl(
                 this,
@@ -505,6 +505,7 @@ actual class JsEngineContext :
             jsTypeOf = null
             jsUint8Array = null
             jsWrapFunction = null
+            null
         }
 
     actual override fun getObjectValue(

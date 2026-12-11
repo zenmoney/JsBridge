@@ -4,9 +4,11 @@ package app.zenmoney.jsbridge
 
 import co.touchlab.stately.concurrency.Lock
 import co.touchlab.stately.concurrency.withLock
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.completeWith
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
@@ -389,6 +391,8 @@ internal class JsContextCore(
 
     private val state = AtomicInt(STATE_ACTIVE)
     private val isCloseCleanupStarted = AtomicInt(0)
+    private var nativeCallDepth = 0
+    private var afterNativeCallsAction: (() -> Unit)? = null
     private val closeHandlersLock = Lock()
     private val closeHandlers = linkedSetOf<CloseHandler>()
 
@@ -417,6 +421,34 @@ internal class JsContextCore(
 
     fun checkOpen() {
         if (isClosed) throw closeCause ?: IllegalStateException("JsContext is already closed")
+    }
+
+    // A native call can re-enter JS or close the context. Never publish a result after close.
+    inline fun <T> withNativeCall(block: () -> T): T {
+        checkOpen()
+        nativeCallDepth++
+        try {
+            return block().also { checkOpen() }
+        } finally {
+            if (--nativeCallDepth == 0) {
+                afterNativeCallsAction?.let { action ->
+                    afterNativeCallsAction = null
+                    action()
+                }
+            }
+        }
+    }
+
+    /** Runs the final part of cleanup now or when the outermost native call returns. */
+    fun afterNativeCalls(action: () -> Unit): Deferred<Unit>? {
+        if (nativeCallDepth == 0) {
+            action()
+            return null
+        }
+        // The original close() will have returned by then. Report failures through closeAsync().
+        val completion = CompletableDeferred<Unit>()
+        afterNativeCallsAction = { completion.completeWith(runCatching(action)) }
+        return completion
     }
 
     val scope: JsScope
@@ -649,21 +681,16 @@ internal class JsContextCore(
         }
     }
 
-    fun close(closeRuntime: () -> Unit) =
-        closeCore {
-            closeRuntime()
-            null
-        }
-
-    fun closeWithCompletion(closeRuntime: () -> Deferred<Unit>) = closeCore(closeRuntime)
-
-    private fun closeCore(closeRuntime: () -> Deferred<Unit>?) {
+    /**
+     * Releases context-owned values before running [cleanup] once on the owning thread.
+     * Return null for synchronous cleanup or a deferred result for [closeAsync] to wait for.
+     */
+    fun close(cleanup: () -> Deferred<Unit>?) {
         beginClose()
         // A close handler may call close() recursively while beginClose() is still notifying handlers.
         // The original close call will perform cleanup after notification finishes.
-        if (state.load() == STATE_NOTIFYING_CLOSE || !isCloseCleanupStarted.compareAndSet(0, 1)) {
-            return
-        }
+        if (state.load() == STATE_NOTIFYING_CLOSE) return
+        if (!isCloseCleanupStarted.compareAndSet(0, 1)) return
 
         var failure = closeHandlerFailure.load()
 
@@ -687,14 +714,10 @@ internal class JsContextCore(
         tagSetter = null
         plainValueFrame = null
 
-        val cleanup = runCatching(closeRuntime).onFailure(::recordFailure).getOrNull()
-        if (cleanup != null && cleanup.isCompleted) {
-            // Preserve synchronous close failures when native cleanup has already finished.
-            runCatching { cleanup.getCompleted() }.onFailure(::recordFailure)
-            completeClose(failure)
-        } else if (cleanup != null) {
+        val completion = runCatching(cleanup).onFailure(::recordFailure).getOrNull()
+        if (completion != null && !completion.isCompleted) {
             val previousFailure = failure
-            cleanup.invokeOnCompletion { cleanupFailure ->
+            completion.invokeOnCompletion { cleanupFailure ->
                 val combined = previousFailure ?: cleanupFailure
                 if (previousFailure != null && cleanupFailure != null && previousFailure !== cleanupFailure) {
                     previousFailure.addSuppressed(cleanupFailure)
@@ -702,6 +725,8 @@ internal class JsContextCore(
                 completeClose(combined)
             }
         } else {
+            // A completed native cleanup can already have failed synchronously.
+            if (completion != null) runCatching { completion.getCompleted() }.onFailure(::recordFailure)
             completeClose(failure)
         }
         failure?.let { throw it }

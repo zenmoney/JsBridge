@@ -6,7 +6,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
-class JsNativeValueOwnershipAndroidTest {
+class JsNativeValueOwnershipAndroidTest : JsV8ContextCloseTest() {
+    override fun isRuntimeClosed(context: JsEngineContext): Boolean = nativeRuntime(context).isReleased
+
     @Test
     fun failedObjectClassificationReleasesIncomingNativeValues() {
         JsEngineContext().use { context ->

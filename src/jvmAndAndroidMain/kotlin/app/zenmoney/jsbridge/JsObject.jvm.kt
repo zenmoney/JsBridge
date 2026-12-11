@@ -21,10 +21,14 @@ internal open class JsObjectImpl(
 
     override fun hashCode(): Int = hashCode
 
+    override fun toString(): String = context.core.withNativeCall { super.toString() }
+
     override fun set(
         key: String,
         value: JsValue?,
     ) {
-        v8Object.set(key, ((value ?: context.NULL) as JsValueImpl).v8Value)
+        context.core.withNativeCall {
+            v8Object.set(key, ((value ?: context.NULL) as JsValueImpl).v8Value)
+        }
     }
 }

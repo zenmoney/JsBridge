@@ -7,7 +7,9 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 
-class JsNativeValueOwnershipJvmTest {
+class JsNativeValueOwnershipJvmTest : JsV8ContextCloseTest() {
+    override fun isRuntimeClosed(context: JsEngineContext): Boolean = context.v8Runtime.isClosed
+
     @Test
     fun failedObjectClassificationReleasesIncomingNativeValues() {
         JsEngineContext().use { context ->
@@ -109,6 +111,37 @@ class JsNativeValueOwnershipJvmTest {
 
                 assertContentEquals(byteArrayOf(20, 30), bytes.toByteArray())
                 assertEquals("length,offset,buffer", eval("__typedArrayReadOrder.join(',')").string)
+            }
+        }
+    }
+
+    @Test
+    fun closingInViewMetadataGetterStopsReadingTheReleasedArray() {
+        for (property in listOf("byteLength", "byteOffset", "buffer")) {
+            JsEngineContext().use { context ->
+                jsScoped(context) {
+                    context.globalThis["closeContext"] =
+                        JsFunction {
+                            context.close()
+                            context.UNDEFINED
+                        }
+                    val bytes =
+                        assertIs<JsUint8Array>(
+                            eval(
+                                """
+                                (() => {
+                                    const value = new Uint8Array([1, 2]);
+                                    const result = value.$property;
+                                    Object.defineProperty(value, "$property", {
+                                        get() { closeContext(); return result; }
+                                    });
+                                    return value;
+                                })()
+                                """.trimIndent(),
+                            ),
+                        )
+                    assertFailsWith<IllegalStateException>(property) { bytes.toByteArray() }
+                }
             }
         }
     }

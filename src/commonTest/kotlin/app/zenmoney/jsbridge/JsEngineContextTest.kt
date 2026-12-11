@@ -9,12 +9,46 @@ import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class JsEngineContextTest : JsContextTest() {
     override fun createContext(): JsContext = JsContext()
+
+    @Test
+    fun runtimeCloseFailureReachesTheCallerWhenThereAreNoNativeCalls() {
+        // Use a separate core to simulate a failed runtime disposal without leaking the real engine.
+        val core = JsContextCore(context)
+        val failure = IllegalStateException("Runtime disposal failed")
+        val thrown =
+            assertFailsWith<IllegalStateException> {
+                core.close { core.afterNativeCalls { throw failure } }
+            }
+        assertSame(failure, thrown)
+    }
+
+    @Test
+    fun deferredRuntimeCloseFailureReachesTheCloseJobWithoutReplacingTheNativeCallFailure() {
+        val core = JsContextCore(context)
+        val cleanupFailure = IllegalStateException("Runtime disposal failed")
+        val callFailure = IllegalArgumentException("Native call failed")
+        var reported: Throwable? = null
+        val thrown =
+            assertFailsWith<IllegalArgumentException> {
+                core.withNativeCall {
+                    core.close { core.afterNativeCalls { throw cleanupFailure } }
+                    val cleanup = core.closeAsync()
+                    assertFalse(cleanup.isCompleted)
+                    cleanup.invokeOnCompletion { reported = it }
+                    throw callFailure
+                }
+            }
+        assertSame(callFailure, thrown)
+        assertSame(cleanupFailure, reported)
+    }
 
     @Test
     fun queuedCallbacksDoNotReenterRegistrationWithEagerDispatcher() =

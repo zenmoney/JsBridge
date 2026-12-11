@@ -163,47 +163,49 @@ actual class JsEngineContext :
     private val promiseClass: JsFunction = evaluateScript("Promise") as JsFunction
 
     @Throws(JsException::class)
-    actual override fun evaluateScript(script: String): JsValue {
-        val v8Value: V8Value =
-            try {
-                v8Runtime
-                    .getExecutor(
-                        """
-                        var appZenmoneyError = undefined;
-                        var appZenmoneyErrorOccurred = undefined;
-                        try {
-                            $script
-                        } catch (e) {
-                            appZenmoneyError = e;
-                            appZenmoneyErrorOccurred = true;
-                        }
-                        """.trimIndent(),
-                    ).execute()
-            } catch (e: Exception) {
-                throw JsException(e.message ?: e.toString(), e, emptyMap())
-            }
-        return createNativeValue(v8Value) { throwExceptionIfNeeded() }
-    }
+    actual override fun evaluateScript(script: String): JsValue =
+        core.withNativeCall {
+            val v8Value: V8Value =
+                try {
+                    v8Runtime
+                        .getExecutor(
+                            """
+                            var appZenmoneyError = undefined;
+                            var appZenmoneyErrorOccurred = undefined;
+                            try {
+                                $script
+                            } catch (e) {
+                                appZenmoneyError = e;
+                                appZenmoneyErrorOccurred = true;
+                            }
+                            """.trimIndent(),
+                        ).execute()
+                } catch (e: Exception) {
+                    throw JsException(e.message ?: e.toString(), e, emptyMap())
+                }
+            createNativeValue(v8Value) { throwExceptionIfNeeded() }
+        }
 
     @Throws(JsException::class)
     actual override fun callFunction(
         f: JsFunction,
         args: List<JsValue>,
         thiz: JsValue,
-    ): JsValue {
-        val v8Value: V8Value =
-            (callFunction as JsFunctionImpl).v8Function.call(
-                v8Runtime.globalObject,
-                *Array(args.size + 2) {
-                    when (it) {
-                        0 -> (f as JsFunctionImpl).v8Function
-                        1 -> (thiz as JsValueImpl).v8Value
-                        else -> (args[it - 2] as JsValueImpl).v8Value
-                    }
-                },
-            )
-        return createNativeValue(v8Value) { throwExceptionIfNeeded() }
-    }
+    ): JsValue =
+        core.withNativeCall {
+            val v8Value: V8Value =
+                (callFunction as JsFunctionImpl).v8Function.call(
+                    v8Runtime.globalObject,
+                    *Array(args.size + 2) {
+                        when (it) {
+                            0 -> (f as JsFunctionImpl).v8Function
+                            1 -> (thiz as JsValueImpl).v8Value
+                            else -> (args[it - 2] as JsValueImpl).v8Value
+                        }
+                    },
+                )
+            createNativeValue(v8Value) { throwExceptionIfNeeded() }
+        }
 
     @Throws(JsException::class)
     actual override fun callFunctionAsConstructor(
@@ -233,18 +235,20 @@ actual class JsEngineContext :
     }
 
     actual override fun createArray(value: Iterable<JsValue>): JsArray =
-        createNativeValue(
-            v8Runtime.createV8ValueArray(),
-            wrap = { JsArrayImpl(this, it).also { registerValue(it) } },
-        ) { array ->
-            if (value is List) {
-                array.push(*Array(value.size) { (value[it] as JsValueImpl).v8Value })
-            } else {
-                value.forEach {
-                    array.push((it as JsValueImpl).v8Value)
+        core.withNativeCall {
+            createNativeValue(
+                v8Runtime.createV8ValueArray(),
+                wrap = { JsArrayImpl(this, it).also { registerValue(it) } },
+            ) { array ->
+                if (value is List) {
+                    array.push(*Array(value.size) { (value[it] as JsValueImpl).v8Value })
+                } else {
+                    value.forEach {
+                        array.push((it as JsValueImpl).v8Value)
+                    }
                 }
-            }
-        } as JsArray
+            } as JsArray
+        }
 
     actual override fun createBoolean(value: Boolean): JsBoolean = createValue(value) as JsBoolean
 
@@ -293,7 +297,7 @@ actual class JsEngineContext :
                 IJavetDirectCallable.ThisAndResult<Exception> { thiz, args ->
                     jsFunctionScoped(this) {
                         val context = context as JsEngineContext
-                        (
+                        val result =
                             try {
                                 _thiz = context.createValue(thiz.toClone()).autoClose()
                                 value(
@@ -303,8 +307,10 @@ actual class JsEngineContext :
                             } catch (e: Exception) {
                                 context.lastException = e
                                 throw e
-                            } as JsValueImpl
-                        ).v8Value.toClone()
+                            }
+                        // Closing the context releases the result. The outer native call reports the closure.
+                        if (core.isClosed) return@jsFunctionScoped v8Runtime.createV8ValueUndefined()
+                        (result as JsValueImpl).v8Value.toClone<V8Value>()
                     }
                 },
             )
@@ -339,7 +345,7 @@ actual class JsEngineContext :
                             it[0] as JsFunction,
                             it[1] as JsFunction,
                         )
-                        context.UNDEFINED
+                        UNDEFINED
                     },
                 ) as JsPromise
             ).escape()
@@ -350,7 +356,7 @@ actual class JsEngineContext :
     actual override fun createStringObject(value: String): JsStringObject =
         createValue(v8Runtime.createV8ValueStringObject(value)) as JsStringObject
 
-    actual override fun createUint8Array(value: ByteArray): JsUint8Array = createValue(value) as JsUint8Array
+    actual override fun createUint8Array(value: ByteArray): JsUint8Array = core.withNativeCall { createValue(value) as JsUint8Array }
 
     private fun createValue(value: Any?): JsValue =
         when (value) {
@@ -396,6 +402,7 @@ actual class JsEngineContext :
         initialize: (T) -> Unit = {},
     ): JsValue =
         try {
+            core.checkOpen()
             initialize(value)
             wrap(value)
         } catch (e: Throwable) {
@@ -498,10 +505,11 @@ actual class JsEngineContext :
         }.also { registerValue(it) }
     }
 
-    actual override fun <T : JsValue> createValueAlias(value: T): T {
-        @Suppress("UNCHECKED_CAST")
-        return createValue((value as JsValueImpl).v8Value.toClone()) as T
-    }
+    actual override fun <T : JsValue> createValueAlias(value: T): T =
+        core.withNativeCall {
+            @Suppress("UNCHECKED_CAST")
+            createValue((value as JsValueImpl).v8Value.toClone()) as T
+        }
 
     internal fun registerValue(value: JsValue) {
         core.addValue(value)
@@ -523,18 +531,18 @@ actual class JsEngineContext :
         core.close {
             callbackContextHandles.forEach { v8Runtime.removeCallbackContext(it) }
             callbackContextIndex = 0
-            v8Runtime.close()
+            core.afterNativeCalls { v8Runtime.close() }
         }
 
     actual override fun getObjectValue(
         obj: JsArray,
         index: Int,
-    ): JsValue = createValue((obj as JsArrayImpl).v8Array.get(index))
+    ): JsValue = core.withNativeCall { createValue((obj as JsArrayImpl).v8Array.get(index)) }
 
     actual override fun getObjectValue(
         obj: JsObject,
         key: String,
-    ): JsValue = createValue((obj as JsObjectImpl).v8Object.get(key))
+    ): JsValue = core.withNativeCall { createValue((obj as JsObjectImpl).v8Object.get(key)) }
 }
 
 internal fun V8Value.closeQuietly() {

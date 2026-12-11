@@ -19,7 +19,6 @@ import app.zenmoney.jsbridge.webview.JsWebViewRequestDiagnostics
 import app.zenmoney.jsbridge.webview.createJsWebView
 import co.touchlab.stately.concurrency.Lock
 import co.touchlab.stately.concurrency.withLock
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.launch
 import kotlin.concurrent.Volatile
@@ -406,7 +405,7 @@ class JsWebViewContext internal constructor(
      */
     override fun close() {
         pendingRequestsLock.withLock { createAdapter = null }
-        core.closeWithCompletion {
+        core.close {
             functionByCallbackId.clear()
             promiseExecutorByCallbackId.clear()
             functionCallbackIds.clear()
@@ -854,7 +853,7 @@ class JsWebViewContext internal constructor(
         }
     }
 
-    private fun closeWebView(): Deferred<Unit> {
+    private fun closeWebView(): Deferred<Unit>? {
         val creation = pendingRequestsLock.withLock { creatingWebView.also { creatingWebView = null } }
         if (creation != null) return creation.closeAsync()
         val initializedWebView = webView
@@ -863,7 +862,7 @@ class JsWebViewContext internal constructor(
             initializedWebView.onMessage = {}
             return initializedWebView.closeAsync()
         }
-        return CompletableDeferred(Unit)
+        return null
     }
 
     private fun dispatchWebViewNativeCallback(block: () -> Unit) {
