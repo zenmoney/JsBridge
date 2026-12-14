@@ -18,7 +18,7 @@ internal expect class JsWebViewRequestSignal() {
 internal class JsWebViewBlockingRequest<T>(
     private val diagnostics: JsWebViewRequestDiagnostics,
     // Tests can advance a monotonic clock and deliver callbacks without sleeping.
-    private val waitForSignal: ((Long) -> Unit)? = null,
+    private val awaitSignal: ((timeoutMillis: Long) -> Unit)? = null,
 ) {
     private val lock = Lock()
 
@@ -118,7 +118,7 @@ internal class JsWebViewBlockingRequest<T>(
             }
             try {
                 if (wait.timeoutMillis > 0) {
-                    if (waitForSignal == null) signal.await(wait.timeoutMillis) else waitForSignal.invoke(wait.timeoutMillis)
+                    if (awaitSignal == null) signal.await(wait.timeoutMillis) else awaitSignal.invoke(wait.timeoutMillis)
                 }
             } catch (failure: Throwable) {
                 // Even interruption of the native wait must not mask an already published reply.

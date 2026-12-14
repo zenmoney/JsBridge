@@ -23,17 +23,34 @@ import platform.WebKit.WKScriptMessageHandlerProtocol
 import platform.WebKit.WKUserContentController
 import platform.WebKit.WKWebView
 import platform.WebKit.WKWebViewConfiguration
+import platform.darwin.DISPATCH_QUEUE_PRIORITY_DEFAULT
 import platform.darwin.DISPATCH_TIME_NOW
 import platform.darwin.NSObject
+import platform.darwin.dispatch_after
 import platform.darwin.dispatch_async
+import platform.darwin.dispatch_get_global_queue
 import platform.darwin.dispatch_get_main_queue
 import platform.darwin.dispatch_semaphore_create
 import platform.darwin.dispatch_semaphore_signal
 import platform.darwin.dispatch_semaphore_wait
 import platform.darwin.dispatch_sync
 import platform.darwin.dispatch_time
+import kotlin.experimental.ExperimentalNativeApi
+import kotlin.native.OsFamily
+import kotlin.native.Platform
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
+
+@OptIn(ExperimentalNativeApi::class)
+internal actual val jsWebViewPauseMonitor: JsWebViewPauseMonitor? =
+    if (Platform.osFamily == OsFamily.IOS) {
+        JsWebViewPauseMonitor(TimeSource.Monotonic) { delayMs, tick ->
+            val queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT.toLong(), 0u)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * 1_000_000L), queue) { tick() }
+        }
+    } else {
+        null
+    }
 
 @OptIn(ExperimentalForeignApi::class)
 internal actual fun createJsWebView(creation: JsWebViewCreation): JsWebView {

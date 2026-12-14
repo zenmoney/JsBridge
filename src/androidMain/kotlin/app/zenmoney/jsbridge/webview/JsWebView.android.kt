@@ -19,6 +19,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
+internal actual val jsWebViewPauseMonitor: JsWebViewPauseMonitor? = null
+
 private var defaultAndroidContext: Context? = null
 
 internal fun setDefaultWebViewContext(context: Context) {

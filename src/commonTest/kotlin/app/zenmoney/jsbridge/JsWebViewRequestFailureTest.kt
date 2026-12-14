@@ -72,6 +72,43 @@ class JsWebViewRequestFailureTest {
     }
 
     @Test
+    fun slowFactoryLeavesTheFullRuntimeInstallationBudget() {
+        val clock = TestTimeSource()
+        val waits = mutableListOf<Long>()
+        var submissions = 0
+        val webView =
+            FailureReportingWebView { _, _ ->
+                submissions++
+                onMessage("""["r",1,["h",8589934593]]""")
+            }
+        lateinit var installed: () -> Unit
+        webView.install = { record, _ ->
+            installed = { record(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED) }
+        }
+        val context =
+            JsWebViewContext(
+                createAdapter = { creation ->
+                    clock += 9_990.milliseconds
+                    creation.create { webView }
+                },
+                timeSource = clock,
+                awaitSignal = { timeoutMillis ->
+                    waits += timeoutMillis
+                    assertEquals(10_000L, timeoutMillis)
+                    clock += 50.milliseconds
+                    installed()
+                },
+            )
+        context.use {
+            context.createFunction { context.UNDEFINED }.close()
+            assertEquals(listOf(10_000L), waits)
+            assertEquals(1, submissions)
+            assertFalse(context.isClosed)
+        }
+        assertTrue(webView.closed)
+    }
+
+    @Test
     fun firstRequestNeedsAReplyFromItsOwnRuntime() {
         val clock = TestTimeSource()
         val webView = FailureReportingWebView { _, _ -> error("Submitted before runtime installation") }

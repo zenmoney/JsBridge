@@ -12,6 +12,7 @@ import app.zenmoney.jsbridge.webview.JsWebViewEvaluationDiagnostics
 import app.zenmoney.jsbridge.webview.JsWebViewEvaluationEvent
 import app.zenmoney.jsbridge.webview.JsWebViewMessage
 import app.zenmoney.jsbridge.webview.JsWebViewMessageHandler
+import app.zenmoney.jsbridge.webview.JsWebViewPauseMonitor
 import app.zenmoney.jsbridge.webview.JsWebViewPromiseReply
 import app.zenmoney.jsbridge.webview.JsWebViewProtocolHandleType
 import app.zenmoney.jsbridge.webview.JsWebViewProtocolValue
@@ -19,6 +20,7 @@ import app.zenmoney.jsbridge.webview.JsWebViewProtocolValueType
 import app.zenmoney.jsbridge.webview.JsWebViewReply
 import app.zenmoney.jsbridge.webview.JsWebViewRequestDiagnostics
 import app.zenmoney.jsbridge.webview.createJsWebView
+import app.zenmoney.jsbridge.webview.jsWebViewPauseMonitor
 import co.touchlab.stately.concurrency.Lock
 import co.touchlab.stately.concurrency.withLock
 import kotlinx.coroutines.CoroutineScope
@@ -62,6 +64,8 @@ private typealias JsWebViewPendingRequests = MutableIntObjectMap<JsWebViewPendin
 class JsWebViewContext internal constructor(
     createAdapter: (JsWebViewCreation) -> JsWebView,
     private val timeSource: TimeSource = TimeSource.Monotonic,
+    private val pauseMonitor: JsWebViewPauseMonitor? = jsWebViewPauseMonitor,
+    private val awaitSignal: ((timeoutMillis: Long) -> Unit)? = null,
 ) : JsContext(Unit) {
     companion object {}
 
@@ -565,6 +569,7 @@ class JsWebViewContext internal constructor(
         scriptChars: Int? = null,
         decode: (R) -> T,
     ): T {
+        pauseMonitor?.enter()
         blockingCallDepth++
         try {
             val reply = awaitWebViewReply(message, operation, scriptChars)
@@ -574,6 +579,7 @@ class JsWebViewContext internal constructor(
             throw createWebViewValue(e.error).use { createException(it) }
         } finally {
             blockingCallDepth--
+            pauseMonitor?.leave()
         }
     }
 
@@ -622,8 +628,8 @@ class JsWebViewContext internal constructor(
         scriptChars: Int?,
     ): JsWebViewReply {
         drainDeallocatedHandles()
-        val diagnostics = JsWebViewRequestDiagnostics(this.id, operation, runtimeDiagnostics, timeSource)
-        val request = JsWebViewBlockingRequest<JsWebViewReply>(diagnostics)
+        val diagnostics = requestDiagnostics(operation)
+        val request = JsWebViewBlockingRequest<JsWebViewReply>(diagnostics, awaitSignal)
         var nativeFailure = false
         val id =
             executeWebViewMessage(message, request, scriptChars) { result, failedNativeExecution ->
@@ -809,6 +815,9 @@ class JsWebViewContext internal constructor(
             buildList(requests.size) { requests.forEachValue { add(it) } }.also { requests.clear() }
         }
 
+    private fun requestDiagnostics(operation: String) =
+        JsWebViewRequestDiagnostics(id, operation, runtimeDiagnostics, timeSource, pauseMonitor = pauseMonitor)
+
     private fun getOrCreateWebView(): JsWebView {
         core.checkOpen()
         val existing = webView
@@ -818,20 +827,22 @@ class JsWebViewContext internal constructor(
             return existing
         }
         val creation = JsWebViewCreation(id)
-        val ready = JsWebViewBlockingRequest<Unit>(JsWebViewRequestDiagnostics(id, "initializeRuntime", runtimeDiagnostics, timeSource))
         val acquire =
             pendingRequestsLock.withLock {
                 core.checkOpen()
                 checkNotNull(createAdapter) { "JsWebView factory has already been used" }.also {
                     createAdapter = null
                     creatingWebView = creation
-                    runtimeReady = ready
                 }
             }
         try {
             val created = acquire(creation)
+            // Acquisition has its own platform wait. Start the installation budget only once the adapter exists.
+            val installation = requestDiagnostics("initializeRuntime")
+            val ready = JsWebViewBlockingRequest<Unit>(installation, awaitSignal)
             pendingRequestsLock.withLock {
                 if (creatingWebView === creation) {
+                    runtimeReady = ready
                     created.onMessage = webViewMessageHandler::handle
                     webView = created
                     creatingWebView = null
