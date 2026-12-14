@@ -333,7 +333,8 @@ class JsWebViewContext internal constructor(
 
     override fun createNumberObject(value: Number): JsNumberObject = evaluateScript("new Number(${value.toDouble()})") as JsNumberObject
 
-    override fun createObject(): JsObject = evaluateScript("({})") as JsObject
+    override fun createObject(): JsObject =
+        executeWebViewMessageBlockingAndDecode(JsWebViewMessage.CreateObject(), "createObject") as JsObject
 
     @OptIn(DelicateCoroutinesApi::class)
     override fun createPromise(executor: JsScope.(resolve: JsFunction, reject: JsFunction) -> Unit): JsPromise {

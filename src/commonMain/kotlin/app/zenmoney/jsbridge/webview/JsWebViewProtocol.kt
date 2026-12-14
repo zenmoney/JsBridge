@@ -19,6 +19,7 @@ internal enum class JsWebViewProtocolCode(
 ) {
     COMMAND_CREATE_ARRAY("a"),
     COMMAND_CREATE_FUNCTION("f"),
+    COMMAND_CREATE_OBJECT("o"),
     COMMAND_CREATE_PROMISE("p"),
     COMMAND_CREATE_UINT8ARRAY("y+"),
 
@@ -150,6 +151,9 @@ internal value class JsWebViewMessage private constructor(
 
         @Suppress("FunctionName")
         fun CreateFunction(callbackId: Int): JsWebViewMessage = message(JsWebViewProtocolCode.COMMAND_CREATE_FUNCTION, ",$callbackId")
+
+        @Suppress("FunctionName")
+        fun CreateObject(): JsWebViewMessage = message(JsWebViewProtocolCode.COMMAND_CREATE_OBJECT)
 
         @Suppress("FunctionName")
         fun CreatePromise(): JsWebViewMessage = message(JsWebViewProtocolCode.COMMAND_CREATE_PROMISE)
@@ -867,6 +871,9 @@ private fun buildJsWebViewRuntimeInstaller(): String =
 
                 case ${JsWebViewProtocolCode.COMMAND_CREATE_ARRAY.toJson()}:
                     return encode(command[1].map(decode), handles);
+
+                case ${JsWebViewProtocolCode.COMMAND_CREATE_OBJECT.toJson()}:
+                    return encode({}, handles);
 
                 case ${JsWebViewProtocolCode.COMMAND_CREATE_UINT8ARRAY.toJson()}: {
                     if (!Array.isArray(command[1]) || command[1][0] !== ${ExpressionValueTag.UINT8_ARRAY.toJson()}) {

@@ -25,6 +25,19 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
     protected open fun runBrowserTimerTest(block: suspend TestScope.() -> Unit) = runTest { block() }
 
     @Test
+    fun createObjectReturnsDistinctPlainObjects() {
+        jsScoped(context) {
+            val first = JsObject()
+            val second = JsObject()
+            val isPlain = eval("value => Object.getPrototypeOf(value) === Object.prototype && !Reflect.ownKeys(value).length") as JsFunction
+            assertTrue(isPlain(first).boolean)
+            first["value"] = JsNumber(42)
+            assertEquals(42, first["value"].int)
+            assertTrue(isPlain(second).boolean)
+        }
+    }
+
+    @Test
     fun executesALargeScriptInTheSameSessionTwice() {
         val script = "/*" + "x".repeat(2_000_000) + "*/\nglobalThis.count = (globalThis.count || 0) + 1; count"
         assertEquals(1, context.evaluateScript(script).use { it.int })

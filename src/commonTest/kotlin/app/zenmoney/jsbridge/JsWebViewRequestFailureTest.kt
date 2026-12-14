@@ -20,6 +20,20 @@ import kotlin.time.TestTimeSource
 
 class JsWebViewRequestFailureTest {
     @Test
+    fun creatingAnObjectSubmitsOneCommandWithoutWrappingAScript() {
+        val commands = mutableListOf<String>()
+        val webView =
+            FailureReportingWebView { script, _ ->
+                commands += script
+                onMessage("""["r",1,["h",1]]""")
+            }
+        testJsWebViewContext { webView }.use { context ->
+            context.createObject().close()
+            assertContains(commands.single(), """dispatch(["o"],1);""")
+        }
+    }
+
+    @Test
     fun pendingRequestKeepsDiagnosticsFromTheNestedFailure() {
         for (timeout in listOf(false, true)) {
             val clock = TestTimeSource()
@@ -122,6 +136,7 @@ class JsWebViewRequestFailureTest {
         }
         testJsWebViewContext(clock) { webView }.use { context ->
             val timeout = assertFailsWith<JsWebViewContextTimeoutException> { context.createObject() }
+            assertEquals("createObject", timeout.operation)
             val failure = assertNotNull(timeout.diagnostics)
             assertEquals("context-initialization", failure.phase)
             assertEquals("none", failure.lastEvent)
