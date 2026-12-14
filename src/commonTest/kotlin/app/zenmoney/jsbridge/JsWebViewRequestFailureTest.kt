@@ -2,6 +2,7 @@ package app.zenmoney.jsbridge
 
 import app.zenmoney.jsbridge.webview.JsWebView
 import app.zenmoney.jsbridge.webview.JsWebViewEvaluationEvent
+import app.zenmoney.jsbridge.webview.JsWebViewPauseMonitor
 import app.zenmoney.jsbridge.webview.TestJsWebView
 import app.zenmoney.jsbridge.webview.testJsWebViewContext
 import kotlinx.coroutines.test.runTest
@@ -106,6 +107,79 @@ class JsWebViewRequestFailureTest {
             assertFalse(context.isClosed)
         }
         assertTrue(webView.closed)
+    }
+
+    @Test
+    fun runtimeFailureReportsNativeTimingsFromInstallation() {
+        val clock = TestTimeSource()
+        val webView = FailureReportingWebView { _, _ -> error("Submitted before runtime installation") }
+        webView.install = { record, _ ->
+            clock += 24.milliseconds
+            record(JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED)
+            clock += 4.milliseconds
+            record(JsWebViewEvaluationEvent.NATIVE_EVALUATION_RETURNED)
+            clock += 9_972.milliseconds
+        }
+        testJsWebViewContext(clock) { webView }.use { context ->
+            val timeout = assertFailsWith<JsWebViewContextTimeoutException> { context.createObject() }
+            val failure = assertNotNull(timeout.diagnostics)
+            assertEquals("context-initialization", failure.phase)
+            assertEquals("none", failure.lastEvent)
+            assertEquals("native-evaluation-returned", failure.runtimeLastEvent)
+            assertEquals(24L, failure.mainDispatchMs)
+            assertEquals(4L, failure.nativeCallDurationMs)
+        }
+    }
+
+    @Test
+    fun failedRuntimeWaitReportsItsOwnExtensionsAndExcludesFactoryTime() {
+        val clock = TestTimeSource()
+        val webView = FailureReportingWebView { _, _ -> error("Submitted before runtime installation") }
+        lateinit var lateReply: () -> Unit
+        webView.install = { record, _ ->
+            lateReply = { record(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED) }
+        }
+        lateinit var tick: () -> Unit
+        var waits = 0
+        val context =
+            JsWebViewContext(
+                createAdapter = { creation ->
+                    clock += 9_990.milliseconds
+                    creation.create { webView }
+                },
+                timeSource = clock,
+                pauseMonitor = JsWebViewPauseMonitor(clock) { _, action -> tick = action },
+                awaitSignal = { timeoutMillis ->
+                    assertTrue(++waits <= 2)
+                    if (waits == 1) {
+                        assertEquals(10_000L, timeoutMillis)
+                        clock += 1_200_000.milliseconds
+                    } else {
+                        assertEquals(9_000L, timeoutMillis)
+                        repeat(9) {
+                            clock += 1_000.milliseconds
+                            tick()
+                        }
+                    }
+                },
+            )
+        context.use {
+            val timeout = assertFailsWith<JsWebViewContextTimeoutException> { context.createFunction { context.UNDEFINED } }
+            val diagnostics = assertNotNull(timeout.diagnostics)
+            assertEquals("createFunction", timeout.operation)
+            assertEquals(1, diagnostics.requestId)
+            assertEquals("context-initialization", diagnostics.phase)
+            assertEquals(2, waits)
+            assertEquals(1_218_990L, diagnostics.requestElapsedMs)
+            assertEquals(1_209_000L, diagnostics.phaseElapsedMs)
+            assertEquals(1_199_000L, diagnostics.pausedMs)
+            assertContains(diagnostics.toString(), "timeoutMs=10000 extensions=1")
+            lateReply()
+            assertEquals("dispatch-requested", diagnostics.runtimeLastEvent)
+            assertTrue(context.isClosed)
+            assertTrue(webView.closed)
+            context.invokeOnClose { assertSame(timeout, it) }
+        }
     }
 
     @Test

@@ -5,11 +5,56 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TestTimeSource
 
 class JsWebViewRequestDiagnosticsTest {
+    @Test
+    fun recordsDispatchAndSynchronousCallSeparatelyFromTheCallback() {
+        val clock = TestTimeSource()
+        val diagnostics = JsWebViewRequestDiagnostics(7, "get", JsWebViewEvaluationDiagnostics(), clock)
+        val record = diagnostics.beginRequest(80)
+        clock += 5.milliseconds
+        record(JsWebViewEvaluationEvent.DISPATCH_REQUESTED)
+        clock += 27.milliseconds
+        assertNull(diagnostics.snapshot(1).mainDispatchMs)
+        record(JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED)
+        clock += 12.milliseconds
+        assertNull(diagnostics.snapshot(1).nativeCallDurationMs)
+        record(JsWebViewEvaluationEvent.NATIVE_EVALUATION_RETURNED)
+        clock += 9_956.milliseconds
+        diagnostics.complete()
+        record(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
+
+        val failure = diagnostics.snapshot(1)
+        assertEquals(27L, failure.mainDispatchMs)
+        assertEquals(12L, failure.nativeCallDurationMs)
+        assertEquals("native-evaluation-returned", failure.lastEvent)
+        assertEquals(10_000L, failure.phaseElapsedMs)
+        assertContains(failure.toString(), "mainDispatchMs=27 nativeCallDurationMs=12")
+        assertNull(failure.mainThreadLagMs)
+        assertNull(failure.mainThreadProbePending)
+    }
+
+    @Test
+    fun synchronousCallbackKeepsItsOutcomeAndPreparationTimingsStayInTheirPhase() {
+        val clock = TestTimeSource()
+        val diagnostics = JsWebViewRequestDiagnostics(7, "eval", JsWebViewEvaluationDiagnostics(), clock)
+        val prepare = diagnostics.beginRequest(200)
+        prepare(JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED)
+        clock += 7.milliseconds
+        prepare(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
+        prepare(JsWebViewEvaluationEvent.NATIVE_EVALUATION_RETURNED)
+        assertEquals("native-evaluation-succeeded", diagnostics.snapshot(1).lastEvent)
+        assertEquals(7L, diagnostics.snapshot(1).nativeCallDurationMs)
+
+        diagnostics.beginScriptExecution(325)
+        assertNull(diagnostics.snapshot(1).mainDispatchMs)
+        assertNull(diagnostics.snapshot(1).nativeCallDurationMs)
+    }
+
     @Test
     fun delayedPreparationBeforeWaiterResumesCanStartExecutionOnce() {
         val clock = TestTimeSource()
@@ -171,6 +216,7 @@ internal fun assertNativeWebViewEvaluationEvents(webView: JsWebView) {
             listOf(
                 JsWebViewEvaluationEvent.DISPATCH_REQUESTED,
                 JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED,
+                JsWebViewEvaluationEvent.NATIVE_EVALUATION_RETURNED,
                 JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED,
             )
         val runtimeEvents = mutableListOf<JsWebViewEvaluationEvent>()

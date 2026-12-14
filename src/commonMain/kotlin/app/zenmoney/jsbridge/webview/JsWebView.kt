@@ -166,7 +166,9 @@ internal abstract class AbstractJsWebView<T : Any>(
                 evaluateOnWebViewThread(script, onComplete)
             } catch (error: Exception) {
                 onComplete(null, error)
+                return@runOnWebViewThread
             }
+            onEvaluationEvent(JsWebViewEvaluationEvent.NATIVE_EVALUATION_RETURNED)
         }
     }
 }

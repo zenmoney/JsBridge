@@ -32,10 +32,22 @@ class JsWebViewContextTimeoutDiagnostics internal constructor(
     private val timeoutMs: Long,
     /** Number of extensions in the current phase, included only in text diagnostics. */
     private val extensions: Int,
+    /** From dispatch to the start of the native evaluation on Main, or null if it hasn't started. */
+    val mainDispatchMs: Long?,
+    /** Synchronous time inside the native evaluation call, or null if no return was observed. */
+    val nativeCallDurationMs: Long?,
+    /** Delay of the latest iOS Main probe within this phase, including any suspension. */
+    val mainThreadLagMs: Long?,
+    /** True when the lag is the age of a pending probe. Null if the phase has no probe. */
+    val mainThreadProbePending: Boolean?,
+    /** Estimated process suspension credited to this phase, excluding the minimum grace period. */
+    val pausedMs: Long,
 ) {
     override fun toString(): String =
         "contextId=$contextId requestId=$requestId phase=$phase " +
             "lastEvent=$lastEvent runtimeLastEvent=$runtimeLastEvent " +
             "requestElapsedMs=$requestElapsedMs phaseElapsedMs=$phaseElapsedMs scriptChars=$scriptChars " +
-            "timeoutMs=$timeoutMs extensions=$extensions"
+            "timeoutMs=$timeoutMs extensions=$extensions " +
+            "mainDispatchMs=$mainDispatchMs nativeCallDurationMs=$nativeCallDurationMs " +
+            "mainThreadLagMs=$mainThreadLagMs mainThreadProbePending=$mainThreadProbePending pausedMs=$pausedMs"
 }

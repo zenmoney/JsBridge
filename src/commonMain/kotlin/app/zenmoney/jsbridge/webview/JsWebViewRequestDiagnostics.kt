@@ -12,24 +12,55 @@ internal enum class JsWebViewEvaluationEvent(
 ) {
     DISPATCH_REQUESTED("dispatch-requested"),
     NATIVE_EVALUATION_REQUESTED("native-evaluation-requested"),
+    NATIVE_EVALUATION_RETURNED("native-evaluation-returned"),
     NATIVE_EVALUATION_SUCCEEDED("native-evaluation-succeeded"),
     NATIVE_EVALUATION_FAILED("native-evaluation-failed"),
 }
 
-internal class JsWebViewEvaluationDiagnostics {
+internal class JsWebViewEvaluationDiagnostics(
+    private val timeSource: TimeSource = TimeSource.Monotonic,
+) {
+    class Snapshot(
+        val lastEvent: String,
+        val mainDispatchMs: Long?,
+        val nativeCallDurationMs: Long?,
+    )
+
     private val lock = Lock()
     private var lastEvent: JsWebViewEvaluationEvent? = null
+    private var dispatchStartedAt: TimeMark? = null
+    private var nativeStartedAt: TimeMark? = null
+    private var mainDispatchMs: Long? = null
+    private var nativeCallDurationMs: Long? = null
 
     fun record(event: JsWebViewEvaluationEvent) {
         lock.withLock {
             val previous = lastEvent
+            when (event) {
+                // The phase starts before the adapter builds the guarded script. Use the actual enqueue time.
+                JsWebViewEvaluationEvent.DISPATCH_REQUESTED -> {
+                    dispatchStartedAt = timeSource.markNow()
+                }
+
+                JsWebViewEvaluationEvent.NATIVE_EVALUATION_REQUESTED -> {
+                    mainDispatchMs = dispatchStartedAt?.elapsedNow()?.inWholeMilliseconds
+                    nativeStartedAt = timeSource.markNow()
+                }
+
+                JsWebViewEvaluationEvent.NATIVE_EVALUATION_RETURNED -> {
+                    nativeCallDurationMs = nativeStartedAt?.elapsedNow()?.inWholeMilliseconds
+                }
+
+                JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED, JsWebViewEvaluationEvent.NATIVE_EVALUATION_FAILED -> {}
+            }
+            // A synchronous callback may have already published the final outcome before the call returned.
             if (previous == null || (previous < JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED && event > previous)) {
                 lastEvent = event
             }
         }
     }
 
-    fun describeLastEvent(): String = lock.withLock { lastEvent?.label ?: "none" }
+    fun snapshot(): Snapshot = lock.withLock { Snapshot(lastEvent?.label ?: "none", mainDispatchMs, nativeCallDurationMs) }
 }
 
 internal enum class JsWebViewRequestPhase(
@@ -61,7 +92,7 @@ internal class JsWebViewRequestDiagnostics(
         var pausedMs = 0L
         var finishedElapsedMs: Long? = null
         var extensions = 0
-        val diagnostics = JsWebViewEvaluationDiagnostics()
+        val diagnostics = JsWebViewEvaluationDiagnostics(timeSource)
 
         fun elapsedMillis(): Long = finishedElapsedMs ?: phaseStartedAt.elapsedNow().inWholeMilliseconds
 
@@ -148,24 +179,53 @@ internal class JsWebViewRequestDiagnostics(
         const val RESUME_GRACE_MS = 1_000L
     }
 
+    private class Observations(
+        val phase: JsWebViewEvaluationDiagnostics.Snapshot,
+        val runtime: JsWebViewEvaluationDiagnostics.Snapshot,
+        val mainProbe: JsWebViewPauseMonitor.MainProbe?,
+    )
+
+    private var failure: Observations? = null
+
+    private fun observations() =
+        Observations(evaluation.diagnostics.snapshot(), runtimeInstallation.snapshot(), pauseMonitor?.mainProbe(evaluation.elapsedMillis()))
+
     fun complete() {
         evaluation.finishedElapsedMs = evaluation.elapsedMillis()
         if (requestElapsedMs == null) requestElapsedMs = requestStartedAt.elapsedNow().inWholeMilliseconds
+        // A delayed callback or Main probe can run before the owner thread attaches the exception.
+        failure = observations()
     }
 
     fun remainingTimeoutMillis(): Long = evaluation.remainingMillis()
 
-    fun snapshot(requestId: Int): JsWebViewContextRequestDiagnostics =
-        JsWebViewContextRequestDiagnostics(
+    fun snapshot(
+        requestId: Int,
+        runtimeInitDiagnostics: JsWebViewRequestDiagnostics? = null,
+    ): JsWebViewContextRequestDiagnostics {
+        // After a shared installation failure only its waiter knows how long the phase took
+        // and how often the budget was renewed. The outer request still owns its ID and total time.
+        val initializing = evaluation.phase == JsWebViewRequestPhase.CONTEXT_INITIALIZATION
+        val source = if (initializing && runtimeInitDiagnostics != null) runtimeInitDiagnostics else this
+        val timing = source.evaluation
+        val observed = source.failure ?: source.observations()
+        val native = if (initializing) observed.runtime else observed.phase
+        return JsWebViewContextRequestDiagnostics(
             contextId = contextId,
             requestId = requestId,
             phase = evaluation.phase.label,
-            lastEvent = evaluation.diagnostics.describeLastEvent(),
-            runtimeLastEvent = runtimeInstallation.describeLastEvent(),
+            lastEvent = observed.phase.lastEvent,
+            runtimeLastEvent = observed.runtime.lastEvent,
             requestElapsedMs = requestElapsedMs ?: requestStartedAt.elapsedNow().inWholeMilliseconds,
-            phaseElapsedMs = evaluation.elapsedMillis(),
+            phaseElapsedMs = timing.elapsedMillis(),
             scriptChars = evaluation.scriptChars,
-            timeoutMs = evaluation.timeoutMillis,
-            extensions = evaluation.extensions,
+            timeoutMs = timing.timeoutMillis,
+            extensions = timing.extensions,
+            mainDispatchMs = native.mainDispatchMs,
+            nativeCallDurationMs = native.nativeCallDurationMs,
+            mainThreadLagMs = observed.mainProbe?.lagMs,
+            mainThreadProbePending = observed.mainProbe?.pending,
+            pausedMs = timing.pausedMs,
         )
+    }
 }

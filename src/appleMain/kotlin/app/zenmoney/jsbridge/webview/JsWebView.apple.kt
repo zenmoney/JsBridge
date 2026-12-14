@@ -5,7 +5,10 @@ import app.zenmoney.jsbridge.JsWebViewContextNativeEvaluationException
 import app.zenmoney.jsbridge.JsWebViewRendererTerminationSignal
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.objcPtr
+import platform.CoreFoundation.CFRunLoopGetMain
+import platform.CoreFoundation.CFRunLoopPerformBlock
 import platform.CoreFoundation.CFRunLoopRunInMode
+import platform.CoreFoundation.CFRunLoopWakeUp
 import platform.CoreFoundation.kCFRunLoopDefaultMode
 import platform.CoreGraphics.CGRectMake
 import platform.Foundation.NSError
@@ -41,10 +44,18 @@ import kotlin.native.Platform
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 
-@OptIn(ExperimentalNativeApi::class)
+@OptIn(ExperimentalNativeApi::class, ExperimentalForeignApi::class)
 internal actual val jsWebViewPauseMonitor: JsWebViewPauseMonitor? =
     if (Platform.osFamily == OsFamily.IOS) {
-        JsWebViewPauseMonitor(TimeSource.Monotonic) { delayMs, tick ->
+        JsWebViewPauseMonitor(
+            TimeSource.Monotonic,
+            postToMain = { respond ->
+                // Main can be inside a synchronous bridge call pumping this run loop mode.
+                val main = CFRunLoopGetMain()
+                CFRunLoopPerformBlock(main, kCFRunLoopDefaultMode) { respond() }
+                CFRunLoopWakeUp(main)
+            },
+        ) { delayMs, tick ->
             val queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT.toLong(), 0u)
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * 1_000_000L), queue) { tick() }
         }

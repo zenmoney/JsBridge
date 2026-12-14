@@ -27,11 +27,35 @@ class JsWebViewPauseIosTest {
                 JsWebViewBlockingRequest<Unit>(diagnostics) {
                     assertEquals(1, ++waits)
                     // Stall the waiting thread past both its deadline and the missed tick threshold.
-                    repeat(2) { usleep(950_000u) }
+                    repeat(3) { usleep(850_000u) }
                 }
             request.beginRequest(42)
             assertFailsWith<JsWebViewContextTimeoutException> { request.await() }
-            assertContains(diagnostics.snapshot(1).toString(), "extensions=0")
+            val failure = diagnostics.snapshot(1)
+            assertEquals(true, failure.mainThreadProbePending)
+            assertTrue(assertNotNull(failure.mainThreadLagMs) > 0)
+            assertEquals(0L, failure.pausedMs)
+            assertContains(failure.toString(), "extensions=0")
+        } finally {
+            monitor.leave()
+        }
+    }
+
+    @Test
+    fun mainCanServiceTheProbeWhileWaitingForWebKit() {
+        assertTrue(NSThread.isMainThread())
+        val monitor = assertNotNull(jsWebViewPauseMonitor)
+        monitor.enter()
+        try {
+            val diagnostics =
+                JsWebViewRequestDiagnostics(7, "get", JsWebViewEvaluationDiagnostics(), baseTimeoutMillis = 2_500, pauseMonitor = monitor)
+            val request = JsWebViewBlockingRequest<Unit>(diagnostics)
+            request.beginRequest(42)
+            assertFailsWith<JsWebViewContextTimeoutException> { request.await() }
+            val failure = diagnostics.snapshot(1)
+            assertEquals(false, failure.mainThreadProbePending)
+            assertNotNull(failure.mainThreadLagMs)
+            assertEquals(0L, failure.pausedMs)
         } finally {
             monitor.leave()
         }

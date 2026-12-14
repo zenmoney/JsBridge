@@ -91,7 +91,10 @@ class JsWebViewContext internal constructor(
 
     @Volatile
     private var runtimeReady: JsWebViewBlockingRequest<Unit>? = null
-    private val runtimeDiagnostics = JsWebViewEvaluationDiagnostics()
+    private val runtimeDiagnostics = JsWebViewEvaluationDiagnostics(timeSource)
+
+    // Owner thread only. Keep the failed wait's timing for all requests, including nested callers.
+    private var runtimeInitDiagnostics: JsWebViewRequestDiagnostics? = null
     private val webViewMessageHandler =
         JsWebViewMessageHandler(
             object : JsWebViewMessageHandler.Listener {
@@ -648,13 +651,15 @@ class JsWebViewContext internal constructor(
                         code = failure.code,
                         isResultTypeUnsupported = failure.isResultTypeUnsupported,
                         operation = operation,
-                        diagnostics = diagnostics.snapshot(id),
+                        diagnostics = diagnostics.snapshot(id, runtimeInitDiagnostics),
                         cause = failure,
                     )
                 } else {
                     failure
                 }
-            if (error is JsWebViewContextTimeoutException && error.diagnostics == null) error.attachDiagnostics(diagnostics.snapshot(id))
+            if (error is JsWebViewContextTimeoutException && error.diagnostics == null) {
+                error.attachDiagnostics(diagnostics.snapshot(id, runtimeInitDiagnostics))
+            }
             // A timeout or native failure leaves execution and refcounts uncertain. Retire the
             // context even if a reply arrives later; the submitted operation must not be retried.
             // This runs on the context's dispatcher after completed replies have been decoded.
@@ -842,6 +847,7 @@ class JsWebViewContext internal constructor(
             val ready = JsWebViewBlockingRequest<Unit>(installation, awaitSignal)
             pendingRequestsLock.withLock {
                 if (creatingWebView === creation) {
+                    runtimeInitDiagnostics = installation
                     runtimeReady = ready
                     created.onMessage = webViewMessageHandler::handle
                     webView = created
@@ -865,6 +871,7 @@ class JsWebViewContext internal constructor(
                 }
             })
             ready.await()
+            runtimeInitDiagnostics = null
             return created
         } finally {
             creation.cancelIfNotStarted()
