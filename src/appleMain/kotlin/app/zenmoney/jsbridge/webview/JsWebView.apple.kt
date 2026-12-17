@@ -4,6 +4,7 @@ import app.zenmoney.jsbridge.JsWebViewBinding
 import app.zenmoney.jsbridge.JsWebViewContextNativeEvaluationException
 import app.zenmoney.jsbridge.JsWebViewRendererTerminationSignal
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.cValue
 import kotlinx.cinterop.objcPtr
 import platform.CoreFoundation.CFRunLoopGetMain
 import platform.CoreFoundation.CFRunLoopPerformBlock
@@ -16,10 +17,13 @@ import platform.Foundation.NSHashTable
 import platform.Foundation.NSHashTableObjectPointerPersonality
 import platform.Foundation.NSHashTableWeakMemory
 import platform.Foundation.NSNumber
+import platform.Foundation.NSOperatingSystemVersion
+import platform.Foundation.NSProcessInfo
 import platform.Foundation.NSString
 import platform.Foundation.NSThread
 import platform.WebKit.WKErrorDomain
 import platform.WebKit.WKErrorJavaScriptResultTypeIsUnsupported
+import platform.WebKit.WKInactiveSchedulingPolicy
 import platform.WebKit.WKNavigationDelegateProtocol
 import platform.WebKit.WKScriptMessage
 import platform.WebKit.WKScriptMessageHandlerProtocol
@@ -63,13 +67,19 @@ internal actual val jsWebViewPauseMonitor: JsWebViewPauseMonitor? =
         null
     }
 
-@OptIn(ExperimentalForeignApi::class)
+@OptIn(ExperimentalNativeApi::class, ExperimentalForeignApi::class)
 internal actual fun createJsWebView(creation: JsWebViewCreation): JsWebView {
     // WKWebView holds its delegate weakly. The release callback keeps it alive until cleanup.
     val delegate = RendererTerminationDelegate()
     return creation.attachOnWebViewThread(
         acquireWebView = {
             val config = WKWebViewConfiguration().apply { userContentController = WKUserContentController() }
+            // This runtime never enters a window. Keep it runnable between bridge calls.
+            if (Platform.osFamily == OsFamily.IOS &&
+                NSProcessInfo.processInfo.isOperatingSystemAtLeastVersion(cValue<NSOperatingSystemVersion> { majorVersion = 17 })
+            ) {
+                config.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicy.WKInactiveSchedulingPolicyThrottle
+            }
             val webView = WKWebView(frame = CGRectMake(0.0, 0.0, 0.0, 0.0), configuration = config)
             webView.navigationDelegate = delegate
             JsWebViewBinding(webView, delegate.rendererTermination)
