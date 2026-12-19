@@ -10,7 +10,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -22,8 +21,6 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 abstract class JsWebViewContextBaseTest : JsContextTest() {
-    protected open fun runBrowserTimerTest(block: suspend TestScope.() -> Unit) = runTest { block() }
-
     @Test
     fun createObjectReturnsDistinctPlainObjects() {
         jsScoped(context) {
@@ -227,7 +224,7 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
 
     @Test
     fun observedTimersPreserveExistingIntervalsAndTheirCancellation() =
-        runBrowserTimerTest {
+        runAsyncRuntimeTest {
             context
                 .evaluateScript(
                     """
@@ -286,7 +283,7 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
 
     @Test
     fun runWaitsForObservedTimeoutAndTimeoutScheduledByItsCallback() =
-        runBrowserTimerTest {
+        runAsyncRuntimeTest {
             val eventLoop = JsEventLoop(coroutineContext)
             try {
                 eventLoop.attachTo(
@@ -319,7 +316,7 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
 
     @Test
     fun runWaitsForObservedIntervalUntilItIsCleared() =
-        runBrowserTimerTest {
+        runAsyncRuntimeTest {
             val eventLoop = JsEventLoop(coroutineContext)
             try {
                 eventLoop.attachTo(
@@ -352,7 +349,7 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
 
     @Test
     fun runSynchronizesObservedTimerRegistrationsQueuedByBrowserMicrotasks() =
-        runBrowserTimerTest {
+        runAsyncRuntimeTest {
             val eventLoop = JsEventLoop(coroutineContext)
             try {
                 eventLoop.attachTo(
@@ -385,7 +382,7 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
 
     @Test
     fun cancellingObserverRestoresBrowserFunctionsAndPreservesPendingCallbacks() =
-        runBrowserTimerTest {
+        runAsyncRuntimeTest {
             context
                 .evaluateScript(
                     """

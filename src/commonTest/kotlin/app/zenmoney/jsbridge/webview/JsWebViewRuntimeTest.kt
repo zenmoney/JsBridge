@@ -432,6 +432,27 @@ class JsWebViewRuntimeTest {
     }
 
     @Test
+    fun postedCallDoesNotExportItsResultOrSendAReply() {
+        assertEquals(
+            "ok",
+            evaluateRuntime(
+                """
+                const bridge = $JS_WEB_VIEW_BRIDGE;
+                bridge.dispatch(["w", "(x => { globalThis.postedValue = x; return {}; })"], 1);
+                const handle = messages.pop()[2][1] % 4294967296;
+                const baseline = __diagnostics.objectByHandle.size;
+                bridge.dispatch(["c", handle, null, [42]]);
+                check(globalThis.postedValue === 42, "call must run with its arguments");
+                check(messages.length === 0, "posted calls have no reply");
+                check(__diagnostics.objectByHandle.size === baseline, "unused result must not retain an object");
+                return "ok";
+                """.trimIndent(),
+                inspectHandles = true,
+            ),
+        )
+    }
+
+    @Test
     fun promiseCreationPublishesAllHandlesInOneReply() {
         assertEquals(
             "ok",

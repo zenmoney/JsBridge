@@ -2,7 +2,7 @@ package app.zenmoney.jsbridge
 
 import androidx.collection.ObjectList
 import androidx.collection.mutableIntLongMapOf
-import androidx.collection.mutableIntObjectMapOf
+import androidx.collection.mutableIntSetOf
 import androidx.collection.mutableObjectListOf
 import androidx.collection.mutableScatterMapOf
 import app.zenmoney.jsbridge.JsEventLoopPolicy.ExistingApiAction
@@ -139,60 +139,60 @@ private fun <T : Any> ObjectList<T>.findNextIndex(
 
 private class JsMicrotaskCheckpoint(
     private val runCheckpoint: JsFunction,
+    val hasTick: Boolean,
     private val disposeAttachment: JsFunction?,
 ) : AutoCloseable {
     val context: JsContext
         get() = runCheckpoint.context
 
+    // run() is serialized. Match the id as well so a late reply cannot resume a later run.
     private var id = 0
-    private var continuationById = mutableIntObjectMapOf<CancellableContinuation<Unit>>()
+    private var pending: CancellableContinuation<Unit>? = null
 
     suspend fun await() {
         if (runCheckpoint.isClosed) return
-        val id = id++
+        id++
         try {
             suspendCancellableCoroutine { cont ->
-                continuationById[id] = cont
+                pending = cont
                 try {
-                    jsScoped(runCheckpoint.context) {
-                        runCheckpoint(JsNumber(id))
+                    jsScoped(context) {
+                        val args = listOf(JsNumber(id))
+                        if (hasTick) runCheckpoint(args) else runCheckpoint.dispatchInvoke(args)
                     }
                 } catch (_: Exception) {
-                    complete(id)
+                    resume()
                 }
             }
         } finally {
-            continuationById.remove(id)
+            pending = null
         }
     }
 
-    fun complete(args: List<JsValue>) {
-        val id = args.getOrNull(0)?.intOrNull ?: return
-        complete(id)
+    inline fun complete(
+        args: List<JsValue>,
+        onSnapshot: (Long, Boolean) -> Unit,
+    ) {
+        if (args.firstOrNull()?.intOrNull != id || pending?.isActive != true) return
+        if (args.size == 3) onSnapshot(args[1].long, args[2].int > 0)
+        resume()
     }
 
-    private fun complete(id: Int) {
-        val cont = continuationById.remove(id) ?: return
-        cont.resume(Unit)
+    private fun resume() {
+        val continuation = pending ?: return
+        pending = null
+        continuation.resume(Unit)
     }
 
     override fun close() {
         // During WebView shutdown its runtime invokes disposal itself. Otherwise restore the
         // browser functions here; a failed navigation RPC must not strand loop completion.
-        if (disposeAttachment != null) {
-            if (!disposeAttachment.isClosed) runCatching { jsScoped(context) { disposeAttachment() } }
-            disposeAttachment.close()
+        disposeAttachment?.let { dispose ->
+            if (!dispose.isClosed) runCatching { dispose.dispatchInvoke() }
+            dispose.close()
         }
         runCheckpoint.close()
-        var continuations: ArrayList<CancellableContinuation<Unit>>? = null
-        continuationById.forEachValue {
-            if (continuations == null) {
-                continuations = ArrayList(continuationById.size)
-            }
-            continuations.add(it)
-        }
-        continuationById.clear()
-        continuations?.forEach { it.resume(Unit) }
+        resume()
     }
 }
 
@@ -231,6 +231,8 @@ class JsEventLoop(
                     microtaskCheckpoints.clear()
                     timerJobs.clear()
                     observedWorkRevisions.clear()
+                    pendingObservers.clear()
+                    observerWaiter = null
                     queuedCallbacks.close()
                     completionException.complete(exception)
                     onCompletion(cause != null, exception)
@@ -247,6 +249,8 @@ class JsEventLoop(
     private val microtaskCheckpoints = mutableObjectListOf<JsMicrotaskCheckpoint>()
     private val timerJobs = mutableScatterMapOf<String, Job>()
     private val observedWorkRevisions = mutableIntLongMapOf()
+    private val pendingObservers = mutableIntSetOf()
+    private var observerWaiter: CompletableJob? = null
     private val lock = Mutex()
     private val queuedCallbacks = Channel<Unit>(Channel.CONFLATED)
 
@@ -285,11 +289,11 @@ class JsEventLoop(
                 throw error
             }
         if (isCompleting || !job.isActive) {
-            jsTick.close()
+            jsTick?.close()
             microtaskCheckpoint.close()
             return
         }
-        jsTicks.add(jsTick)
+        if (jsTick != null) jsTicks.add(jsTick)
         microtaskCheckpoints.add(microtaskCheckpoint)
         requestTick()
     }
@@ -312,6 +316,7 @@ class JsEventLoop(
     internal fun detachFrom(context: JsContext) {
         require(context.core.eventLoop == this) { "JsContext is not attached to this event loop" }
         observedWorkRevisions.remove(context.core.id)
+        finishObservedWork(context.core.id)
         for (index in jsTicks.size - 1 downTo 0) {
             if (jsTicks[index].context === context) {
                 jsTicks.removeAt(index).close()
@@ -335,13 +340,15 @@ class JsEventLoop(
     private fun createAttachment(
         context: JsContext,
         policies: JsEventLoopPolicies,
-    ): Pair<JsFunction, JsMicrotaskCheckpoint> =
+    ): Pair<JsFunction?, JsMicrotaskCheckpoint> =
         jsScoped(context) {
             var timerEventsValid = true
             lateinit var microtaskCheckpoint: JsMicrotaskCheckpoint
             val microtaskCallback =
                 JsFunction {
-                    microtaskCheckpoint.complete(it)
+                    microtaskCheckpoint.complete(it) { revision, pending ->
+                        updateObservedWork(this.context, revision, pending)
+                    }
                     JsUndefined()
                 }
             val nativeTimerEvent =
@@ -534,8 +541,6 @@ class JsEventLoop(
                         let nativeTimerScheduler = null;
                         let observedWorkRevision = 0;
                         let observedWorkCount = 0;
-                        let stateWithoutCallbacks = '0:0:0';
-                        let stateWithCallbacks = '1:0:0';
                         let timerEventsEnabled = false;
                         let queueWakeupPending = false;
                         let ticking = false;
@@ -590,11 +595,7 @@ class JsEventLoop(
                             // Only crossing the shared idle boundary changes native waiting.
                             if (wasPending === isPending) return;
                             observedWorkRevision++;
-                            const state = ':' + observedWorkRevision + ':' + (isPending ? '1' : '0');
-                            stateWithoutCallbacks = '0' + state;
-                            stateWithCallbacks = '1' + state;
-                            // tick returns this same snapshot, so changes inside its callbacks need no
-                            // separate native notification (or WebView callback Promise).
+                            // The checkpoint after the callbacks captures their final state in one message.
                             if (disposed || !timerEventsEnabled || ticking) return;
                             try {
                                 // WebView callbacks return Promises. Observation must preserve scheduler errors.
@@ -697,6 +698,7 @@ class JsEventLoop(
                             }
                             restoreProperties(rollback);
                         }
+                        let hasTick;
                         try {
                             const timers = resolveApiGroup('TIMERS', () => globalThis,
                                 ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'],
@@ -780,12 +782,14 @@ class JsEventLoop(
                                     unregister = bridge.addDisposeCallback(disposeAttachment);
                                 }
                             }
+                            hasTick = timers.action === 'REPLACE' ||
+                                immediate.action === 'REPLACE' || nextTick.action === 'REPLACE';
                         } catch (error) {
                             disposeAttachment(true);
                             throw error;
                         }
                         // Accessors can schedule work and then throw. Publish observation only after
-                        // installation succeeds; tick also captures registrations made during installation.
+                        // installation succeeds. The first snapshot accounts for earlier registrations.
                         timerEventsEnabled = !disposed;
                         function runCallbacks (timerId) {
                             if (nativeTimerScheduler) nativeTimerScheduler.activate(timerId);
@@ -815,17 +819,19 @@ class JsEventLoop(
                                 // the following microtasks. Only an idle tick needs another wakeup.
                                 queueWakeupPending = didRun;
                             }
-                            // Capture pending browser work in the same RPC as the tick. Native
-                            // notifications may still be in transit; their revisions cannot overwrite this snapshot.
-                            return observers.length > 0
-                                ? (didRun ? stateWithCallbacks : stateWithoutCallbacks)
-                                : didRun;
+                            return didRun;
                         }
-                        async function drainMicrotasks () {
+                        async function drainMicrotasks (id) {
                             for (let i = 0; i < $MICROTASK_CHECKPOINT_ITERATIONS; i++) {
                                 await undefined;
                             }
-                            ignoreRejection(microtaskCallback.apply(this, arguments));
+                            // The browser runs its own callbacks. Include the latest state even if
+                            // the corresponding observer notification is still in transit.
+                            if (observers.length > 0) {
+                                ignoreRejection(microtaskCallback(id, observedWorkRevision, observedWorkCount));
+                            } else {
+                                ignoreRejection(microtaskCallback(id));
+                            }
                         }
                         function runMicrotaskCheckpoint () {
                             // The native continuation is completed by microtaskCallback, not this Promise.
@@ -833,7 +839,7 @@ class JsEventLoop(
                             ignoreRejection(drainMicrotasks.apply(this, arguments));
                         }
                         return {
-                            tick: tick,
+                            tick: hasTick ? tick : null,
                             runMicrotaskCheckpoint: runMicrotaskCheckpoint,
                             disposeAttachment: observers.length > 0 ? disposeAttachment : null,
                         };
@@ -846,10 +852,11 @@ class JsEventLoop(
                     val disposeAttachment = it["disposeAttachment"] as? JsFunction
                     var tick: JsFunction? = null
                     try {
-                        tick = (it["tick"] as JsFunction).escape()
+                        tick = (it["tick"] as? JsFunction)?.escape()
                         microtaskCheckpoint =
                             JsMicrotaskCheckpoint(
                                 runCheckpoint = (it["runMicrotaskCheckpoint"] as JsFunction).escape(),
+                                hasTick = tick != null,
                                 // OBSERVE may resolve to SKIP or INSTALL. Only actual observers need cleanup.
                                 disposeAttachment = disposeAttachment?.escape(),
                             )
@@ -874,8 +881,7 @@ class JsEventLoop(
         if (!job.isActive) {
             return false
         }
-        // This scan covers every context, including work that already signalled a wakeup. Consume
-        // that signal before scanning; notifications arriving during/after the scan still wake run().
+        // Consume the wakeup before running callbacks so new work can signal again.
         queuedCallbacks.tryReceive()
         var timerId = timerId
         var shouldContinue: Boolean
@@ -898,26 +904,10 @@ class JsEventLoop(
                     val tickShouldContinue =
                         context.runIfOpen {
                             jsScoped(context) {
-                                val result =
-                                    if (timerIdForTick != null) {
-                                        tick(JsNumber(timerIdForTick))
-                                    } else {
-                                        tick.invoke()
-                                    }
-                                if (result is JsString) {
-                                    val state = result.string
-                                    var revision = 0L
-                                    var index = 2
-                                    // The attachment returns a canonical "didRun:revision:pending" snapshot.
-                                    // Parse in place without a list or substring allocations on every tick.
-                                    while (state[index] != ':') {
-                                        revision = revision * 10 + (state[index] - '0')
-                                        index++
-                                    }
-                                    updateObservedWork(context, revision, state[index + 1] == '1')
-                                    state[0] == '1'
+                                if (timerIdForTick != null) {
+                                    tick(JsNumber(timerIdForTick)).boolean
                                 } else {
-                                    result.boolean
+                                    tick.invoke().boolean
                                 }
                             }
                         } ?: false
@@ -943,6 +933,8 @@ class JsEventLoop(
                 timerId = null
             }
         } while (job.isActive && shouldContinue)
+        // A callback in a mixed context can cancel an observed timer without a notification.
+        if (didRun) resumeObserverWaiter()
         return didRun
     }
 
@@ -991,7 +983,11 @@ class JsEventLoop(
             return
         }
         withContext(coroutineContext) {
+            // The previous run may have been cancelled while waiting. Reconcile again
+            // before waiting for a notification that may already be in transit.
+            resumeObserverWaiter()
             tick()
+            awaitCheckpoints(onlyPendingPromises = true)
         }
         while (true) {
             var hasChildren = false
@@ -1008,46 +1004,49 @@ class JsEventLoop(
                         // An eager dispatcher must not execute callbacks inside their registration.
                         yield()
                         tick()
+                        awaitCheckpoints(onlyPendingPromises = true)
                     }
                 } while (!child.isCompleted)
             }
             if (hasChildren) continue
             val shouldContinueAfterMicrotasks =
                 withContext(coroutineContext) {
-                    var attachmentsChanged = false
-                    withTimeoutOrNull(10000) {
-                        var index = 0
-                        while (index < microtaskCheckpoints.size) {
-                            if (!job.isActive) {
-                                return@withTimeoutOrNull
-                            }
-                            val checkpoint = microtaskCheckpoints[index]
-                            val nextCheckpoint =
-                                if (index + 1 < microtaskCheckpoints.size) {
-                                    microtaskCheckpoints[index + 1]
-                                } else {
-                                    null
-                                }
-                            checkpoint.await()
-                            // The WebView acknowledgement resumes us from a native callback job.
-                            // Let that job finish before checking whether the loop is idle again.
-                            yield()
-                            if (index < microtaskCheckpoints.size && microtaskCheckpoints[index] === checkpoint) {
-                                index++
-                            } else {
-                                index = microtaskCheckpoints.findNextIndex(checkpoint, nextCheckpoint)
-                                if (index < 0) {
-                                    attachmentsChanged = true
-                                    return@withTimeoutOrNull
-                                }
-                            }
-                        }
-                    }
-                    tick() || attachmentsChanged
+                    val attachmentsChanged = awaitCheckpoints()
+                    val moreWork = tick() || attachmentsChanged
+                    // A completion notification can lag behind its registration. Only wait
+                    // for observers after reconciling their state with the page.
+                    if (!moreWork && pendingObservers.isNotEmpty()) observerWaiter = Job(job)
+                    moreWork
                 }
             if (shouldContinueAfterMicrotasks || job.children.any()) continue
             break
         }
+    }
+
+    /** Returns true if detachment changed the list enough to require another pass. */
+    private suspend fun awaitCheckpoints(onlyPendingPromises: Boolean = false): Boolean {
+        var index = 0
+        while (job.isActive && index < microtaskCheckpoints.size) {
+            val checkpoint = microtaskCheckpoints[index]
+            // Before waiting for a job, check only suspended producers and awaiters whose
+            // document might have disappeared without another tick to detect it.
+            if (onlyPendingPromises && (checkpoint.hasTick || checkpoint.context.core.pendingPromiseCount == 0)) {
+                index++
+                continue
+            }
+            val next = if (index + 1 < microtaskCheckpoints.size) microtaskCheckpoints[index + 1] else null
+            // A missing reply leaves the last known timer state in effect.
+            withTimeoutOrNull(10_000) { checkpoint.await() }
+            // Let the native callback that resumed us finish before testing for idle.
+            yield()
+            if (index < microtaskCheckpoints.size && microtaskCheckpoints[index] === checkpoint) {
+                index++
+            } else {
+                index = microtaskCheckpoints.findNextIndex(checkpoint, next)
+                if (index < 0) return true
+            }
+        }
+        return false
     }
 
     private fun updateObservedWork(
@@ -1059,12 +1058,17 @@ class JsEventLoop(
         val contextId = context.core.id
         if (revision <= observedWorkRevisions.getOrDefault(contextId, -1L)) return
         observedWorkRevisions[contextId] = revision
-        val jobId = "$contextId.observed"
-        if (hasPendingWork) {
-            if (jobId !in timerJobs) timerJobs[jobId] = Job(job)
-        } else {
-            (timerJobs.remove(jobId) as? CompletableJob)?.complete()
-        }
+        if (hasPendingWork) pendingObservers.add(contextId) else finishObservedWork(contextId)
+    }
+
+    private fun finishObservedWork(contextId: Int) {
+        if (pendingObservers.remove(contextId) && pendingObservers.isEmpty()) resumeObserverWaiter()
+    }
+
+    private fun resumeObserverWaiter() {
+        val waiter = observerWaiter ?: return
+        observerWaiter = null
+        waiter.complete()
     }
 
     fun cancel(exception: Throwable? = null) {

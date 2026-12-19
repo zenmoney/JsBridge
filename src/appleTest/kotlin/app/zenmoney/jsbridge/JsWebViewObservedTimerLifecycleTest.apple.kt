@@ -6,11 +6,11 @@ import app.zenmoney.jsbridge.JsEventLoopPolicy.MissingApiAction.SKIP
 import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_BRIDGE
 import app.zenmoney.jsbridge.webview.createTestWebViewRequest
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -121,11 +121,11 @@ class JsWebViewObservedTimerLifecycleTest {
             }
         }
 
-    private fun runBrowserTimerTest(block: suspend TestScope.() -> Unit) {
+    private fun runBrowserTimerTest(block: suspend CoroutineScope.() -> Unit) {
         val request = createTestWebViewRequest<Unit>("browser timer lifecycle test with active main run loop")
         val queue = dispatch_queue_create("app.zenmoney.jsbridge.browser.timer.lifecycle.test", null)
         dispatch_async(queue) {
-            request.complete(runCatching { runTest { block() } })
+            request.complete(runCatching { runTest { withContext(Dispatchers.Default.limitedParallelism(1), block) } })
         }
         request.await()
     }

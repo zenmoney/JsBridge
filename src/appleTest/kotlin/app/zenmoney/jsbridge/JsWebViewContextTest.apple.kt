@@ -10,7 +10,6 @@ import app.zenmoney.jsbridge.webview.createTestWebViewRequest
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.withContext
 import platform.CoreGraphics.CGRectMake
 import platform.Foundation.NSThread
@@ -36,19 +35,14 @@ class JsWebViewContextTest : JsWebViewContextBaseTest() {
 
     override fun createContext(): JsContext = JsWebViewContext()
 
-    override fun runBrowserTimerTest(block: suspend TestScope.() -> Unit) {
+    override fun runAsyncRuntimeTest(block: suspend CoroutineScope.() -> Unit) {
         val request = createTestWebViewRequest<Unit>("browser timer test with active main run loop")
         val queue = dispatch_queue_create("app.zenmoney.jsbridge.browser.timers.test", null)
         dispatch_async(queue) {
-            request.complete(runCatching { super.runBrowserTimerTest(block) })
+            // The real renderer cannot complete a checkpoint on the virtual test clock.
+            request.complete(runCatching { super.runAsyncRuntimeTest { withContext(Dispatchers.Default.limitedParallelism(1), block) } })
         }
         request.await()
-    }
-
-    override fun runAsyncRuntimeTest(block: suspend CoroutineScope.() -> Unit) {
-        // WebKit callbacks need an active main run loop and real time. Advancing runTest's
-        // virtual checkpoint timeout while callbacks are in transit can keep run() retrying.
-        runBrowserTimerTest { withContext(Dispatchers.Default.limitedParallelism(1), block) }
     }
 
     override val expectedUnhandledRejectionCallbackEvents: List<String> =
@@ -84,7 +78,7 @@ class JsWebViewContextTest : JsWebViewContextBaseTest() {
             assertSame(delegate, webView.navigationDelegate)
             JsWebViewContext(acquireWebView = { binding }, releaseWebView = {}).use { context ->
                 assertWebViewWorksWithStrictCsp(context)
-                runBrowserTimerTest { assertWebViewAsyncWorksWithStrictCsp(context) }
+                runAsyncRuntimeTest { assertWebViewAsyncWorksWithStrictCsp(context) }
             }
         } finally {
             webView.navigationDelegate = null

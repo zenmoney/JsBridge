@@ -933,7 +933,7 @@ private fun buildJsWebViewRuntimeInstaller(): String =
                     const f = objectByHandle.get(command[1]);
                     const thiz = command[2] == null ? globalThis : objectByHandle.get(command[2]);
                     const value = f.apply(thiz, command[3].map(decode));
-                    return encode(value, handles);
+                    return handles === undefined ? undefined : encode(value, handles);
                 }
 
                 case ${JsWebViewProtocolCode.COMMAND_CONSTRUCT.toJson()}: {
@@ -1013,7 +1013,8 @@ private fun buildJsWebViewRuntimeInstaller(): String =
                     return;
                 }
 
-                if (message[0] === ${JsWebViewProtocolCode.COMMAND_UPDATE_REF_COUNTS.toJson()}) {
+                if (message[0] === ${JsWebViewProtocolCode.COMMAND_UPDATE_REF_COUNTS.toJson()} ||
+                    message[0] === ${JsWebViewProtocolCode.COMMAND_CALL_FUNCTION.toJson()}) {
                     runCommand(message);
                     return;
                 }

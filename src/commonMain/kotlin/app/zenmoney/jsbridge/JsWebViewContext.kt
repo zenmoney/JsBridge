@@ -227,15 +227,31 @@ class JsWebViewContext internal constructor(
         f: JsFunction,
         args: List<JsValue>,
         thiz: JsValue,
-    ): JsValue =
-        executeWebViewMessageBlockingAndDecode(
-            JsWebViewMessage.CallFunction(
-                functionHandle = (f as JsWebViewObject).handle,
-                thisHandle = (thiz as? JsWebViewObject)?.handle,
-                args = args.map(::createWebViewProtocolValue),
-            ),
-            "call",
+    ): JsValue = executeWebViewMessageBlockingAndDecode(functionCall(f, args, thiz), "call")
+
+    private fun functionCall(
+        f: JsFunction,
+        args: List<JsValue>,
+        thiz: JsValue,
+    ): JsWebViewMessage =
+        JsWebViewMessage.CallFunction(
+            functionHandle = (f as JsWebViewObject).handle,
+            thisHandle = (thiz as? JsWebViewObject)?.handle,
+            args = args.map(::createWebViewProtocolValue),
         )
+
+    internal fun dispatchFunctionCall(
+        f: JsFunction,
+        args: List<JsValue>,
+    ) {
+        drainDeallocatedHandles()
+        evaluateWebViewMessage(functionCall(f, args, globalThis), onFailure = { error ->
+            // A missing session cannot deliver the callback that completes the posted work.
+            if (error !is JsWebViewContextNativeEvaluationException || !error.isResultTypeUnsupported) {
+                onSessionFailure(error)
+            }
+        })
+    }
 
     override fun callFunctionAsConstructor(
         f: JsFunction,
@@ -727,6 +743,7 @@ class JsWebViewContext internal constructor(
         requestId: Int = 0,
         request: JsWebViewBlockingRequest<JsWebViewReply>? = null,
         scriptChars: Int? = null,
+        onFailure: ((Throwable) -> Unit)? = null,
     ) {
         val initializedWebView =
             try {
@@ -746,7 +763,9 @@ class JsWebViewContext internal constructor(
             }
         try {
             val script = if (requestId == 0) message.toScript(changes) else message.toScript(requestId, changes)
-            if (requestId == 0) {
+            if (onFailure != null) {
+                initializedWebView.evaluateJavaScript(script, {}, onFailure)
+            } else if (requestId == 0) {
                 // Commands have no waiting request. Avoid a renderer acknowledgement for
                 // each native callback reply whose result and execution failure are unused.
                 initializedWebView.evaluateJavaScript(script)
@@ -855,7 +874,7 @@ class JsWebViewContext internal constructor(
                     creatingWebView = null
                 }
             }
-            val observer = created.rendererTermination.invokeOnTermination(::onRendererTerminated)
+            val observer = created.rendererTermination.invokeOnTermination(::onSessionFailure)
             invokeOnClose { observer.dispose() }
             created.rendererTermination.terminationCause?.let { throw it }
             core.checkOpen()
@@ -880,7 +899,7 @@ class JsWebViewContext internal constructor(
         }
     }
 
-    private fun onRendererTerminated(error: Throwable) {
+    private fun onSessionFailure(error: Throwable) {
         core.recordCloseCause(error)
         failPendingRequests(error, nativeFailure = true)
         // Only the owning thread may release JS handles. An unattached context observes the failure on its next request.

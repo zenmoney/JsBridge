@@ -93,6 +93,14 @@ are not awaited. Observed intervals keep `run()` pending until cleared through a
 wrapped clear function. Queued event-loop callbacks continue to run while the loop
 awaits native Promises.
 
+When the page keeps all its schedulers, timers in another context can run without
+calling `tick()` on the page. Before waiting for observed timers or returning,
+the loop checks the page's timer state after draining microtasks. It also checks
+the document while a native Promise producer or waiter is suspended. In WebView
+these checks suspend the coroutine and leave the dispatcher thread available for
+navigation decisions. Explicit JavaScript calls and ticks for replaced or newly
+installed APIs still run synchronously.
+
 This is resilience within the page's JavaScript realm, not isolation from arbitrary
 page changes. Removing the bridge's symbol property, modifying JavaScript built-ins,
 or hiding the native channel before initialization can still prevent execution.

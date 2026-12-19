@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
@@ -28,13 +29,13 @@ import kotlin.test.assertTrue
 
 class JsWebViewTimerObservationProtocolTest {
     @Test
-    fun aLostWebViewDuringTickDoesNotCancelOtherContextsOrTheirTimers() =
+    fun aLostWebViewDuringCheckpointDoesNotCancelOtherContextsOrTheirTimers() =
         assertOtherTimersSurvive { context, webView ->
             webView.detachOnNextRequest(context.id)
         }
 
     @Test
-    fun rendererLossDuringTickDoesNotCancelOtherTimers() =
+    fun rendererLossDuringCheckpointDoesNotCancelOtherTimers() =
         assertOtherTimersSurvive { _, webView ->
             webView.onNextRequest = { webView.rendererTermination.notifyTerminated(IllegalArgumentException("Renderer failed")) }
         }
@@ -52,7 +53,7 @@ class JsWebViewTimerObservationProtocolTest {
         }
 
     @Test
-    fun closingAfterDetachmentBeforeTickResumesDoesNotCancelOtherTimers() =
+    fun closingAfterDetachmentBeforeCheckpointResumesDoesNotCancelOtherTimers() =
         assertOtherTimersSurvive { context, webView ->
             webView.onNextRequest = { onFailure ->
                 onFailure(JsWebViewContextDetachedException(context.id))
@@ -61,7 +62,7 @@ class JsWebViewTimerObservationProtocolTest {
         }
 
     @Test
-    fun detachingDuringTickReleasesSuspendedProducerWithoutCancellingOtherTimers() =
+    fun detachingDuringCheckpointReleasesSuspendedProducerWithoutCancellingOtherTimers() =
         assertOtherTimersSurvive { context, webView ->
             jsScoped(context) {
                 JsPromise {
@@ -121,7 +122,7 @@ class JsWebViewTimerObservationProtocolTest {
         }
 
     @Test
-    fun closingWebViewDuringTickDoesNotCancelOtherContextsOrTheirTimers() =
+    fun closingWebViewDuringCheckpointDoesNotCancelOtherContextsOrTheirTimers() =
         assertOtherTimersSurvive { context, webView -> webView.onNextRequest = { context.closeAsync() } }
 
     @Test
@@ -270,6 +271,204 @@ class JsWebViewTimerObservationProtocolTest {
         }
 
     @Test
+    fun checkpointSubmissionFailureResumesTheLoopWithoutClosingTheContext() =
+        runTest {
+            withTimerWebView { context, loop, webView ->
+                webView.onNextRequest = { error("Checkpoint submission failed") }
+                withTimeout(1_000) { loop.run() }
+
+                assertFalse(context.isClosed)
+                assertEquals(42, context.evaluateScript("42").use { it.int })
+                withTimeout(1_000) { loop.run() }
+            }
+        }
+
+    @Test
+    fun checkpointTimeoutKeepsTheContextOpenAndLateRepliesCannotResumeTheNextRun() =
+        runTest {
+            withTimerWebView { context, loop, webView ->
+                val replies = mutableListOf<String>()
+                val forward = webView.onMessage
+                webView.onMessage = { message ->
+                    if (message.startsWith("""["f",""")) replies += message else forward(message)
+                }
+
+                withTimeout(11_000) { loop.run() }
+                assertEquals(10_000L, testScheduler.currentTime)
+                assertFalse(context.isClosed)
+
+                val nextRun = async { loop.run() }
+                testScheduler.runCurrent()
+                webView.onMessage = forward
+                assertEquals(2, replies.size)
+                forward(replies[0])
+                testScheduler.runCurrent()
+                assertFalse(nextRun.isCompleted)
+                forward(replies[1])
+                withTimeout(1_000) { nextRun.await() }
+                assertEquals(42, context.evaluateScript("42").use { it.int })
+            }
+        }
+
+    @Test
+    fun checkpointTimeoutPreservesObservedTimers() =
+        runTest {
+            withTimerWebView { context, loop, webView ->
+                JsEngineContext().use { plugin ->
+                    loop.attachTo(plugin)
+                    context.evaluateScript("globalThis.timer = setTimeout(() => {}, 100)").close()
+                    testScheduler.runCurrent()
+                    webView.onNextRequest = { /* Neither execution failure nor callback. */ }
+                    val running = async { loop.run() }
+                    testScheduler.advanceTimeBy(10_001)
+                    assertFalse(context.isClosed)
+                    assertFalse(running.isCompleted)
+                    context.evaluateScript("__fireBrowserTimer(timer)").close()
+                    withTimeout(1_000) { running.await() }
+                    assertFalse(plugin.isClosed)
+                    assertTrue(loop.coroutineContext[Job]!!.isActive)
+                }
+            }
+        }
+
+    @Test
+    fun detachmentReleasesAnAwaiterWhileThePluginIsRunning() =
+        runTest {
+            withTimerWebView { context, loop, webView ->
+                JsEngineContext().use { plugin ->
+                    loop.attachTo(plugin)
+                    plugin.evaluateScript("setTimeout(() => {}, 1)").close()
+                    val running = async { loop.run() }
+                    testScheduler.runCurrent()
+
+                    context.evaluateScript("new Promise(() => {})").use { promise ->
+                        val waiting = async(start = CoroutineStart.UNDISPATCHED) { runCatching { promise.awaitEscaped() } }
+                        webView.detachOnNextRequest(context.id)
+                        withTimeout(1_000) { running.await() }
+                        assertTrue(waiting.await().exceptionOrNull() is JsWebViewContextDetachedException)
+                        assertTrue(context.isClosed)
+                    }
+                }
+            }
+        }
+
+    @Test
+    fun pluginTimerDoesNotPollBrowserOwnedCallbacks() =
+        runTest {
+            withTimerWebView { _, loop, webView ->
+                JsEngineContext().use { plugin ->
+                    loop.attachTo(plugin)
+                    plugin.evaluateScript("globalThis.done = false; setTimeout(() => { done = true; }, 1)").close()
+                    webView.resetTraffic()
+                    testScheduler.advanceTimeBy(2)
+                    assertTrue(plugin.evaluateScript("done").use { it.boolean })
+                    assertEquals(0, webView.functionCalls)
+                    withTimeout(1_000) { loop.run() }
+                    assertTrue(webView.functionCalls > 0, "The idle scan must still reconcile browser work")
+                }
+            }
+        }
+
+    @Test
+    fun pluginCallbacksDoNotPollAnObservedPageOnEachTurn() =
+        runTest {
+            withTimerWebView { _, loop, webView ->
+                JsEngineContext().use { plugin ->
+                    loop.attachTo(plugin)
+                    val schedules =
+                        listOf(
+                            "for (let i = 1; i <= 100; i++) setTimeout(() => calls++, i)",
+                            "for (let i = 1; i <= 100; i++) setImmediate(() => calls++)",
+                            "globalThis.interval = setInterval(() => { if (++calls === 100) clearInterval(interval); }, 1)",
+                        )
+                    for (schedule in schedules) {
+                        webView.resetTraffic()
+                        plugin.evaluateScript("globalThis.calls = 0; $schedule").close()
+                        withTimeout(1_000) { loop.run() }
+                        assertEquals(100, plugin.evaluateScript("calls").use { it.int }, schedule)
+                        assertEquals(1, webView.functionCalls, schedule)
+                    }
+                }
+            }
+        }
+
+    @Test
+    fun idleCheckFindsATimerRegisteredWhileWaitingForThePlugin() =
+        runTest {
+            withTimerWebView { context, loop, webView ->
+                JsEngineContext().use { plugin ->
+                    loop.attachTo(plugin)
+                    plugin.evaluateScript("setTimeout(() => {}, 1)").close()
+                    val running = async { loop.run() }
+                    testScheduler.runCurrent()
+
+                    webView.delayTimerNotifications = true
+                    context.evaluateScript("globalThis.timer = setTimeout(() => {}, 100)").close()
+                    testScheduler.advanceTimeBy(2)
+                    assertTrue(webView.delayedNotifications.isNotEmpty())
+                    assertFalse(running.isCompleted, "The browser timer is still pending")
+
+                    context.evaluateScript("__fireBrowserTimer(timer)").close()
+                    webView.flushTimerNotifications()
+                    withTimeout(1_000) { running.await() }
+                }
+            }
+        }
+
+    @Test
+    fun browserCompletionDuringPluginWorkDoesNotStrandTheObserver() =
+        runTest {
+            withTimerWebView { context, loop, webView ->
+                JsEngineContext().use { plugin ->
+                    loop.attachTo(plugin)
+                    plugin.evaluateScript("for (let i = 1; i <= 100; i++) setTimeout(() => {}, i)").close()
+                    webView.delayTimerNotifications = true
+                    context.evaluateScript("globalThis.timer = setTimeout(() => {}, 100)").close()
+                    webView.resetTraffic()
+                    val running = async { loop.run() }
+                    testScheduler.runCurrent()
+                    context.evaluateScript("__fireBrowserTimer(timer)").close()
+                    assertEquals(2, webView.delayedNotifications.size)
+                    withTimeout(1_000) { running.await() }
+                    assertEquals(1, webView.functionCalls)
+                    webView.flushTimerNotifications()
+                }
+            }
+        }
+
+    @Test
+    fun checkpointReconcilesAnAlreadyDeliveredRegistrationBeforeWaiting() =
+        runTest {
+            withTimerWebView { context, loop, webView ->
+                context.evaluateScript("globalThis.timer = setTimeout(() => {}, 100)").close()
+                testScheduler.runCurrent()
+                webView.delayTimerNotifications = true
+                context.evaluateScript("__fireBrowserTimer(timer)").close()
+                assertEquals(1, webView.delayedNotifications.size)
+                withTimeout(1_000) { loop.run() }
+                webView.flushTimerNotifications()
+                withTimeout(1_000) { loop.run() }
+            }
+        }
+
+    @Test
+    fun nextRunRechecksThePageAfterCancellationWhileWaitingForAnObserver() =
+        runTest {
+            withTimerWebView { context, loop, webView ->
+                context.evaluateScript("globalThis.timer = setTimeout(() => {}, 100)").close()
+                val running = async { loop.run() }
+                testScheduler.runCurrent()
+                assertFalse(running.isCompleted)
+                running.cancelAndJoin()
+
+                webView.delayTimerNotifications = true
+                context.evaluateScript("clearTimeout(timer)").close()
+                assertEquals(1, webView.delayedNotifications.size)
+                withTimeout(1_000) { loop.run() }
+            }
+        }
+
+    @Test
     fun snapshotTracksDelayedRegistrationAndIgnoresNotificationsOlderThanCompletion() =
         runTest {
             withTimerWebView { context, eventLoop, webView ->
@@ -280,7 +479,7 @@ class JsWebViewTimerObservationProtocolTest {
                 val running = async { eventLoop.run() }
                 testScheduler.runCurrent()
                 // Only observer messages are delayed; microtask checkpoints can complete normally.
-                // Without the synchronous snapshot, run() would already return here.
+                // Without the checkpoint snapshot, run() would already return here.
                 assertFalse(running.isCompleted)
                 assertEquals(1, webView.delayedNotifications.size)
 
@@ -378,7 +577,7 @@ class JsWebViewTimerObservationProtocolTest {
         }
 
     @Test
-    fun unobservedAttachmentsNeedOnlyTwoTicksAndOneCheckpointWithoutExportedPromises() =
+    fun unobservedAttachmentsOnlyTickWhenTheyOwnCallbacks() =
         runTest {
             for (policy in listOf(JsEventLoopPolicy(KEEP, SKIP), JsEventLoopPolicy(REPLACE, INSTALL))) {
                 withTimerWebView(attachOnEntry = false) { context, eventLoop, webView ->
@@ -387,7 +586,7 @@ class JsWebViewTimerObservationProtocolTest {
 
                     withTimeout(1_000) { eventLoop.runAndComplete() }
 
-                    assertEquals(3, webView.functionCalls, "Idle run needs two ticks and a checkpoint, with no disposal RPC: $policy")
+                    assertEquals(if (policy.ifPresent == KEEP) 1 else 3, webView.functionCalls, "Idle run: $policy")
                     assertEquals(
                         0,
                         webView.functionResults.count { it.startsWith("[\"h\",") },
@@ -437,7 +636,7 @@ class JsWebViewTimerObservationProtocolTest {
 
                         withTimeout(1_000) { eventLoop.runAndComplete() }
 
-                        assertEquals(3, webView.functionCalls, "No observer was installed: $policy, removeTimers=$removeTimers")
+                        assertEquals(if (ifMissing == SKIP) 1 else 3, webView.functionCalls, "No observer was installed: $policy")
                         assertEquals(emptyList(), webView.nativeEvents)
                         assertEquals(0, webView.functionResults.count { it.startsWith("[\"h\",") })
                     }
@@ -446,7 +645,7 @@ class JsWebViewTimerObservationProtocolTest {
         }
 
     @Test
-    fun initialTickConsumesTheAttachmentWakeupWithoutPollingObservedWorkAgain() =
+    fun checkpointFindsObservedWorkWithoutPollingAgain() =
         runTest {
             withTimerWebView { context, eventLoop, webView ->
                 webView.delayTimerNotifications = true
@@ -456,7 +655,7 @@ class JsWebViewTimerObservationProtocolTest {
                 testScheduler.runCurrent()
 
                 assertFalse(running.isCompleted)
-                assertEquals(1, webView.functionCalls, "The first tick already captured all work; await the observer without another RPC")
+                assertEquals(1, webView.functionCalls, "The checkpoint already captured all work")
 
                 context.evaluateScript("__fireBrowserTimer(timer)").close()
                 webView.delayedNotifications.forEach(webView.onMessage)
@@ -716,7 +915,7 @@ class JsWebViewTimerObservationProtocolTest {
         }
 
     @Test
-    fun tickSnapshotAccountsForObservedRegistrationsWithoutNotificationRoundTrips() =
+    fun checkpointAccountsForObservedRegistrationsWithoutNotificationRoundTrips() =
         runTest {
             withTimerWebView(attachOnEntry = false) { context, eventLoop, webView ->
                 eventLoop.attachTo(context, policies = JsEventLoopPolicies(timers = JsEventLoopPolicy(OBSERVE, SKIP)))
@@ -733,13 +932,30 @@ class JsWebViewTimerObservationProtocolTest {
                 webView.resetTraffic()
                 val running = async { eventLoop.run() }
                 testScheduler.runCurrent()
-                assertFalse(running.isCompleted, "The tick snapshot must register the remaining observed work")
+                assertFalse(running.isCompleted, "The checkpoint must register the remaining observed work")
                 assertEquals(emptyList(), webView.nativeEvents, "The snapshot replaces all observe notifications inside tick")
 
                 context.evaluateScript("__fireBrowserTimer(timer)").close()
                 withTimeout(1_000) { running.await() }
                 assertEquals(1, context.evaluateScript("calls").use { it.int })
                 assertEquals(listOf("observe"), webView.nativeEvents, "External completion still needs a notification")
+            }
+        }
+
+    @Test
+    fun callbackCanClearAnObservedTimerWhileTheLoopIsWaitingForIt() =
+        runTest {
+            withTimerWebView(attachOnEntry = false) { context, loop, webView ->
+                loop.attachTo(context, JsEventLoopPolicies(timers = JsEventLoopPolicy(OBSERVE, SKIP)))
+                context.evaluateScript("globalThis.timer = setTimeout(() => {}, 100)").close()
+                val running = async { loop.run() }
+                testScheduler.runCurrent()
+                assertFalse(running.isCompleted)
+
+                webView.resetTraffic()
+                context.evaluateScript("setImmediate(() => clearTimeout(timer))").close()
+                withTimeout(1_000) { running.await() }
+                assertEquals(listOf("queued"), webView.nativeEvents)
             }
         }
 
@@ -866,7 +1082,7 @@ private class TimerProtocolWebView(
         val callbackId = CALLBACK_ID.find(message)?.groupValues?.get(1)
         if (callbackId != null) EVENT.find(message)?.let { nativeEvents += it.groupValues[1] }
         if (delayTimerNotifications && callbackId != null) {
-            if (timerListenerId == null) timerListenerId = callbackId
+            if (timerListenerId == null && EVENT.containsMatchIn(message)) timerListenerId = callbackId
             if (callbackId == timerListenerId) {
                 delayedNotifications += message
                 return
@@ -884,7 +1100,7 @@ private class TimerProtocolWebView(
         if (CALLBACK_REPLY.containsMatchIn(script)) callbackReplies++
         CALL.find(script)?.let {
             functionCalls++
-            callRequests += it.groupValues[1]
+            it.groups[1]?.let { id -> callRequests += id.value }
         }
         if (delayCallbackReplies && script.contains(".dispatch([\"+\",")) {
             delayedCallbackReplies += script
@@ -921,7 +1137,7 @@ private class TimerProtocolWebView(
 
     private companion object {
         val CALLBACK_REPLY = Regex("""\.dispatch\(\["[+-]",""")
-        val CALL = Regex("""\.dispatch\(\["c",\d+,.*],(\d+)\);$""")
+        val CALL = Regex("""\.dispatch\(\["c",\d+,.*](?:,(\d+))?\);$""")
         val RESULT = Regex("""^\["r",(\d+),(.+)]$""")
         val EVENT = Regex(""",\["(schedule|cancel|queued|observe)"(?:,|\])""")
         val CALLBACK_ID = Regex("""^\["f",\d+,(\d+),""")

@@ -93,7 +93,7 @@ fun JsPromise(
                 val produce = pendingBlock ?: return@launch
                 pendingBlock = null
                 owner.runIfOpen {
-                    promiseScope.settle(resolve, reject, produce)
+                    owner.withPendingPromise { promiseScope.settle(resolve, reject, produce) }
                     // A deferred executor can start after the loop is already waiting for the JS result.
                     eventLoop.requestTick()
                 }
@@ -116,6 +116,15 @@ fun JsPromise(
         pendingBlock = null
         producer?.cancel()
         throw e
+    }
+}
+
+private inline fun <T> JsContext.withPendingPromise(block: () -> T): T {
+    core.pendingPromiseCount++
+    try {
+        return block()
+    } finally {
+        core.pendingPromiseCount--
     }
 }
 
@@ -150,7 +159,7 @@ internal suspend fun JsValue.awaitInScope(scope: JsScope): JsValue {
     val waiter =
         owner.core
             .requireEventLoop()
-            .async(start = CoroutineStart.UNDISPATCHED) { runCatching { _awaitInScope(scope) } }
+            .async(start = CoroutineStart.UNDISPATCHED) { runCatching { owner.withPendingPromise { _awaitInScope(scope) } } }
     val result =
         try {
             waiter.await()

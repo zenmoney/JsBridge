@@ -420,6 +420,8 @@ internal class JsContextCore(
     @Volatile
     var eventLoop: JsEventLoop? = null
 
+    var pendingPromiseCount = 0
+
     private val state = AtomicInt(STATE_ACTIVE)
     private val isCloseCleanupStarted = AtomicInt(0)
     private var nativeCallDepth = 0

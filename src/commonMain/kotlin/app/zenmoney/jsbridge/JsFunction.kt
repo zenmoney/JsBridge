@@ -27,6 +27,14 @@ internal fun JsFunction.call(
     thiz: JsValue = context.globalThis,
 ): JsValue = context.callFunction(this, args, thiz)
 
+/** Dispatch a call without requesting its result. Local engines execute it immediately. */
+internal fun JsFunction.dispatchInvoke(args: List<JsValue> = emptyList()) {
+    when (val owner = context) {
+        is JsWebViewContext -> owner.dispatchFunctionCall(this, args)
+        else -> jsScoped(owner) { invoke(args) }
+    }
+}
+
 @Throws(JsException::class)
 internal fun JsFunction.callAsConstructor(args: List<JsValue> = emptyList()): JsValue = context.callFunctionAsConstructor(this, args)
 
