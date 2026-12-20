@@ -33,6 +33,21 @@ import kotlin.test.assertTrue
 
 class JsWebViewContextProtocolTest {
     @Test
+    fun arrayConversionsReadLengthOnce() =
+        runTest {
+            withTimerWebView(policies = null) { context, _, view ->
+                val array = context.evaluateScript("[1, 2]") as JsArray
+                view.resetTraffic()
+                assertEquals(listOf(1, 2), array.map { it.int })
+                assertEquals(listOf("length"), view.propertyReads)
+
+                view.resetTraffic()
+                assertEquals(listOf(1.0, 2.0), array.toPlainList())
+                assertEquals(listOf("length"), view.propertyReads)
+            }
+        }
+
+    @Test
     fun staleIdleReplyCannotCompleteTheLoopDuringScriptExecution() =
         runTest {
             withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->

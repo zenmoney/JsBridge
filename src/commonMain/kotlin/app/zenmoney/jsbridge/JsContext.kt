@@ -786,10 +786,11 @@ internal class JsContextCore(
             @Suppress("UNCHECKED_CAST")
             return state[value] as List<Any?>
         }
-        val result = ArrayList<Any?>(value.size)
+        val size = value.size
+        val result = ArrayList<Any?>(size)
         state[value] = result
         try {
-            for (index in 0 until value.size) {
+            for (index in 0 until size) {
                 result.add(value[index].toPlainValue())
             }
             return result

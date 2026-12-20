@@ -32,7 +32,10 @@ inline fun <R, C : MutableCollection<in R>> JsArray.mapTo(
         return destination
     }
 
-inline fun <T> JsArray.map(transform: JsScope.(JsValue) -> T): List<T> = mapTo(ArrayList(size), transform)
+inline fun <T> JsArray.map(transform: JsScope.(JsValue) -> T): List<T> =
+    jsScoped(context) {
+        List(size) { index -> transform(this, get(index)) }
+    }
 
 inline fun JsArray.forEach(action: JsScope.(JsValue) -> Unit) =
     jsScoped(context) {

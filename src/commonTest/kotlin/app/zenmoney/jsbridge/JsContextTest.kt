@@ -426,6 +426,24 @@ abstract class JsContextTest {
     }
 
     @Test
+    fun intConversionReadsBoxedNumberAtMostOnce() {
+        val number = context.evaluateScript("globalThis.reads = 0; Object.assign(new Number(1), {valueOf() { return ++reads }})")
+        assertEquals(1, number.use { it.int })
+        assertTrue(context.evaluateScript("reads").use { it.int } <= 1)
+    }
+
+    @Test
+    fun intConversionRejectsFractionsAndOverflow() {
+        jsScoped(context) {
+            assertEquals(Int.MIN_VALUE, JsNumber(Int.MIN_VALUE.toDouble()).intOrNull)
+            assertEquals(Int.MAX_VALUE, JsNumber(Int.MAX_VALUE.toDouble()).intOrNull)
+            for (value in listOf(Int.MIN_VALUE - 1.0, Int.MAX_VALUE + 1.0, 0.5, Double.NaN, Double.POSITIVE_INFINITY)) {
+                assertNull(JsNumber(value).intOrNull)
+            }
+        }
+    }
+
+    @Test
     fun globalObjectEqualsGlobalThis() {
         val thiz = context.evaluateScript("this")
         val globalThis = context.evaluateScript("globalThis")

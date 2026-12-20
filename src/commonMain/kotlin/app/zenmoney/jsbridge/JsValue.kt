@@ -148,30 +148,12 @@ val JsValue.int: Int
             ?: throw NumberFormatException("$this is not an Int")
 
 val JsValue.intOrNull: Int?
-    get() =
-        when (val n = (this as? JsNumber)?.toNumber()) {
-            null -> {
-                null
-            }
-
-            is Int -> {
-                n
-            }
-
-            is Byte,
-            is Short,
-            -> {
-                n.toInt()
-            }
-
-            else -> {
-                when (val l = longOrNull) {
-                    null -> null
-                    in Int.MIN_VALUE..Int.MAX_VALUE -> l.toInt()
-                    else -> null
-                }
-            }
-        }
+    get() {
+        val number = (this as? JsNumber)?.toNumber() ?: return null
+        if (number is Int) return number
+        val result = number.toInt()
+        return if (result.toDouble() == number.toDouble()) result else null
+    }
 
 val JsValue.long: Long
     get() =
