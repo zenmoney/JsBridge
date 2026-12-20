@@ -11,6 +11,38 @@ class JsNativeValueOwnershipJvmTest : JsV8ContextCloseTest() {
     override fun isRuntimeClosed(context: JsEngineContext): Boolean = context.v8Runtime.isClosed
 
     @Test
+    fun javaScriptCanRetainACallbackAfterItsWrapperCloses() {
+        JsEngineContext().use { context ->
+            jsScoped(context) {
+                context.globalThis["live"] = JsFunction { JsNumber(42) }
+                repeat(100) { JsFunction { JsUndefined() } }
+            }
+            context.v8Runtime.lowMemoryNotification()
+            assertEquals(42, context.evaluateScript("live()").use { it.int })
+        }
+    }
+
+    @Test
+    fun closingDuringAScriptSkipsItsRemainingNativeCallbacks() {
+        JsEngineContext().use { context ->
+            var called = false
+            context.globalThis["finish"] =
+                JsFunction(context) {
+                    context.close()
+                    context.UNDEFINED
+                }
+            context.globalThis["late"] =
+                JsFunction(context) {
+                    called = true
+                    context.UNDEFINED
+                }
+            assertFailsWith<JsContextClosedException> { context.evaluateScript("finish(); late()") }
+            assertFalse(called)
+            assertEquals(0, context.v8Runtime.callbackContextCount)
+        }
+    }
+
+    @Test
     fun deferredFailureReleasesTheUnpublishedResult() {
         JsEngineContext().use { context ->
             context.globalThis["queue"] =

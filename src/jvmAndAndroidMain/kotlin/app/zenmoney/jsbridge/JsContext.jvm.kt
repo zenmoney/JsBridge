@@ -28,6 +28,7 @@ import com.caoccao.javet.values.reference.V8ValueStringObject
 import com.caoccao.javet.values.reference.V8ValueTypedArray
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
+import java.util.WeakHashMap
 import kotlin.Throws
 
 actual sealed class JsContext actual constructor(
@@ -138,8 +139,9 @@ actual class JsEngineContext :
         evaluateScript(jsPromiseRejectionTrackingScript).close()
     }
 
-    private var callbackContextIndex = 0
-    private var callbackContextHandles = LongArray(10) { 0 }
+    // Javet owns each callback until V8 collects the function. Only live registrations need
+    // explicit cleanup at shutdown, even if the Kotlin function wrapper closed much earlier.
+    private var callbacks: WeakHashMap<JavetCallbackContext, Unit>? = null
 
     private val callFunction: JsFunctionImpl =
         evaluateScript(
@@ -279,6 +281,7 @@ actual class JsEngineContext :
                 name,
                 JavetCallbackType.DirectCallThisAndResult,
                 IJavetDirectCallable.ThisAndResult<Exception> { thiz, args ->
+                    if (core.isClosed) return@ThisAndResult v8Runtime.createV8ValueUndefined()
                     jsFunctionScoped(this) {
                         val context = context as JsEngineContext
                         val result =
@@ -298,9 +301,10 @@ actual class JsEngineContext :
                     }
                 },
             )
-        return (createValue(v8Runtime.createV8ValueFunction(callbackContext)) as JsFunction).also {
-            registerCallbackContextHandle(callbackContext.handle)
-        }
+        val function = v8Runtime.createV8ValueFunction(callbackContext)
+        val registrations = callbacks ?: WeakHashMap<JavetCallbackContext, Unit>().also { callbacks = it }
+        registrations[callbackContext] = Unit
+        return createValue(function) as JsFunction
     }
 
     actual override fun createNumber(value: Number): JsNumber = createValue(value) as JsNumber
@@ -515,19 +519,15 @@ actual class JsEngineContext :
         core.removeValue(value)
     }
 
-    private fun registerCallbackContextHandle(handle: Long) {
-        if (callbackContextHandles.size <= callbackContextIndex) {
-            callbackContextHandles = callbackContextHandles.copyOf(callbackContextHandles.size * 3 / 2)
-        }
-        callbackContextHandles[callbackContextIndex++] = handle
-    }
-
     actual override fun close() =
         core.close {
-            callbackContextHandles.forEach { v8Runtime.removeCallbackContext(it) }
-            callbackContextIndex = 0
-            jsThrown.closeQuietly()
-            core.closeRuntimeAfterNativeCalls { v8Runtime.close() }
+            // A script can invoke another callback after one of its callbacks closed the context.
+            core.closeRuntimeAfterNativeCalls {
+                callbacks?.keys?.forEach { v8Runtime.removeCallbackContext(it.handle) }
+                callbacks = null
+                jsThrown.closeQuietly()
+                v8Runtime.close()
+            }
         }
 
     actual override fun getObjectValue(
