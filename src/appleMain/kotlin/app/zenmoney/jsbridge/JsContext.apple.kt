@@ -159,13 +159,13 @@ actual class JsEngineContext :
     private var jsNumber: JSValue? = jsContext.evaluateScript("Number")!!
     private var jsPromise: JSValue? = jsContext.evaluateScript("Promise")!!
     private var jsString: JSValue? = jsContext.evaluateScript("String")!!
+    private var jsUint8Array: JSValue? = jsContext.evaluateScript("Uint8Array")!!
     private var jsTypeOf: JSValue? =
         jsContext.evaluateScript(
             """
             (isPromise => value => {
                 if (typeof value !== 'object') return typeof value;
                 try {
-                    if (value instanceof Uint8Array) return 'Uint8Array';
                     if (value instanceof Boolean) return 'boolean';
                     if (value instanceof Number) return 'number';
                     if (value instanceof String) return 'string';
@@ -178,7 +178,6 @@ actual class JsEngineContext :
             })($jsIsPromise)
             """.trimIndent(),
         )!!
-    private var jsUint8Array: JSValue? = jsContext.evaluateScript("Uint8Array")!!
     private var jsWrapFunction: JSValue? =
         jsContext.evaluateScript(
             """
@@ -392,14 +391,15 @@ actual class JsEngineContext :
         ).also { registerValue(it) }
 
     actual override fun createUint8Array(value: ByteArray): JsUint8Array =
-        JsUint8ArrayImpl(
-            this,
-            jsUint8Array.checkNotNull().constructWithArguments(
-                listOf(
-                    JSValue.valueWithObject(value.asList(), jsContext)!!,
-                ),
-            )!!,
-        ).also { registerValue(it) }
+        withNativeCall {
+            JsUint8ArrayImpl(this, jsContext.createUint8Array(value)).also { registerValue(it) }
+        }
+
+    internal fun copyUint8Array(view: JSValue): JSValue {
+        val copy = jsUint8Array.checkNotNull().constructWithArguments(listOf(view))
+        throwExceptionIfNeeded()
+        return copy.checkNotNull()
+    }
 
     private fun createValue(value: Any?): JsValue =
         when (value) {
@@ -469,6 +469,10 @@ actual class JsEngineContext :
                         JsDateImpl(this, value)
                     }
 
+                    value.isUint8Array() -> {
+                        JsUint8ArrayImpl(this, value)
+                    }
+
                     else -> {
                         val typeValue = jsTypeOf.checkNotNull().callWithArguments(listOf(value))
                         throwExceptionIfNeeded()
@@ -480,7 +484,6 @@ actual class JsEngineContext :
                             type == "bigint" -> createBigIntNumber(value)
                             type == "string" -> JsStringObjectImpl(this, value)
                             type == "function" -> JsFunctionImpl(this, value)
-                            type == "Uint8Array" -> JsUint8ArrayImpl(this, value)
                             value.isObject -> JsObjectImpl(this, value)
                             else -> TODO()
                         }
