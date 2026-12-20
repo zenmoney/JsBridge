@@ -109,6 +109,10 @@ class JsWebViewContext internal constructor(
     private var completedCalls = 0
     private val completedOutOfOrder = mutableIntSetOf()
     private var pendingCallbackReleases: MutableList<Runnable>? = null
+
+    // Owner thread only. Ordered notifications (e.g. clearInterval) must follow their
+    // registrations even if the native channel delivers them in reverse order.
+    private val waitingNotifications = mutableIntObjectMapOf<MutableList<() -> Unit>>()
     private val pendingDeallocatedHandles = mutableIntListOf()
     private val pendingHandleRefCountChanges = mutableIntIntMapOf()
 
@@ -167,6 +171,7 @@ class JsWebViewContext internal constructor(
                     args: List<JsWebViewProtocolValue>,
                     call: Int,
                     kind: JsWebViewCallbackKind,
+                    dependency: Int,
                 ) {
                     val loop = core.eventLoop
                     val notification = kind != JsWebViewCallbackKind.CALL
@@ -184,6 +189,9 @@ class JsWebViewContext internal constructor(
                             core.eventLoop?.onNativeReply(this@JsWebViewContext, if (notification) null else -jsCallbackId)
                         } finally {
                             if (call > 0) onNativeCallCompleted(call)
+                            if (kind == JsWebViewCallbackKind.CANCELLABLE_NOTIFICATION) {
+                                waitingNotifications.remove(call)?.forEach { runIfOpen { it() } }
+                            }
                         }
                     }
 
@@ -211,6 +219,12 @@ class JsWebViewContext internal constructor(
                     }
                     // Cancellation must still release the handles and advance the native call sequence.
                     dispatchWebViewNativeCallback(loop = loop) {
+                        if (dependency > completedCalls && dependency !in completedOutOfOrder) {
+                            waitingNotifications.getOrPut(dependency) { mutableListOf() }.add {
+                                deliver(loop.isActive && core.eventLoop === loop)
+                            }
+                            return@dispatchWebViewNativeCallback
+                        }
                         // State changes must still reach a live loop after cancelChildren().
                         // Ordinary callbacks obey their own job's cancellation.
                         val active = if (kind == JsWebViewCallbackKind.NOTIFICATION) loop.isActive else isActive
@@ -1241,6 +1255,7 @@ class JsWebViewContext internal constructor(
     }
 
     private fun closeWebView(): Deferred<Unit>? {
+        waitingNotifications.clear()
         val creation = pendingRequestsLock.withLock { creatingWebView.also { creatingWebView = null } }
         if (creation != null) return creation.closeAsync()
         val initializedWebView = webView

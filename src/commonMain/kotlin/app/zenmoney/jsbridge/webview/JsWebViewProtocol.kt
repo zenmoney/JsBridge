@@ -460,6 +460,7 @@ internal class JsWebViewMessageHandler(
             args: List<JsWebViewProtocolValue>,
             call: Int,
             kind: JsWebViewCallbackKind,
+            dependency: Int,
         )
 
         fun onDeallocate(handle: Int)
@@ -556,7 +557,16 @@ internal class JsWebViewMessageHandler(
                     }
                     args = decodedArgs
                 }
-                val call = message.readCallNumber(index)
+                // Only an ordered notification can depend on one specific earlier call.
+                var dependency = 0
+                val call =
+                    if (type == JsWebViewProtocolCode.CALLBACK_ORDERED_NOTIFICATION) {
+                        val number = message.decodePackedProtocolInt(message.expectJsonChar(index, ','))
+                        dependency = message.readCallNumber(number.decodedProtocolIndex())
+                        number.decodedProtocolInt().also { check(dependency < it) }
+                    } else {
+                        message.readCallNumber(index)
+                    }
                 if (type != JsWebViewProtocolCode.CALLBACK_FUNCTION) check(call > 0) { "Ordered notification requires a call number" }
                 val kind =
                     when {
@@ -564,7 +574,7 @@ internal class JsWebViewMessageHandler(
                         call == 0 || type == JsWebViewProtocolCode.CALLBACK_ORDERED_NOTIFICATION -> JsWebViewCallbackKind.NOTIFICATION
                         else -> JsWebViewCallbackKind.CALL
                     }
-                listener.onFunction(jsCallbackId, callbackId, thiz, args, call, kind)
+                listener.onFunction(jsCallbackId, callbackId, thiz, args, call, kind, dependency)
             }
 
             JsWebViewProtocolCode.CALLBACK_PROMISE_CREATED -> {
@@ -765,6 +775,7 @@ private fun jsWebViewRuntimeBody(): String =
         let postedCalls = 0;
         const notificationReceiver = {};
         const orderedNotificationReceiver = {};
+        const registrationCall = Symbol();
         const cancellableNotificationReceiver = {};
         const deferredResults = new WeakMap();
         let probeWork = null;
@@ -1020,12 +1031,14 @@ private fun jsWebViewRuntimeBody(): String =
                         if (disposed) throw new Error(contextClosedMessage);
                         const orderedNotification = this === orderedNotificationReceiver;
                         const cancellableNotification = this === cancellableNotificationReceiver;
+                        const registration = orderedNotification ? args.shift() : null;
+                        const dependency = registration && registration[registrationCall];
                         const notification = orderedNotification || cancellableNotification || this === notificationReceiver;
                         const thiz = notification ? globalThis : this;
-                        return new Promise((resolve, reject) => {
+                        let call = 0;
+                        const reply = new Promise((resolve, reject) => {
                             const jsCallbackId = nextJsCallbackId++;
                             const callbackHandles = [];
-                            let call = 0;
                             try {
                                 const encodedThis = encode(thiz, callbackHandles);
                                 const encodedArgs = encodeAsList(args, callbackHandles);
@@ -1040,16 +1053,20 @@ private fun jsWebViewRuntimeBody(): String =
                                     : '${JsWebViewProtocolCode.CALLBACK_FUNCTION.toJson()}';
                                 post(
                                     '[' + type + ',' +
-                                    jsCallbackId + ',' + callbackId + ',' + encodedThis + ',' + encodedArgs + (call ? ',' + call : '') + ']'
+                                    jsCallbackId + ',' + callbackId + ',' + encodedThis + ',' + encodedArgs +
+                                    (call ? ',' + call : '') + (dependency ? ',' + dependency : '') + ']'
                                 );
                                 commitHandles(callbackHandles);
                             } catch (error) {
                                 if (call && call === postedCalls) postedCalls--;
+                                call = 0;
                                 if (pendingJsCallbacks.delete(jsCallbackId)) releaseCallbackHandles(callbackHandles);
                                 rollbackHandles(callbackHandles);
                                 reject(error);
                             }
                         });
+                        if (cancellableNotification) reply[registrationCall] = call;
+                        return reply;
                     }, handles);
                 }
 
@@ -1133,6 +1150,8 @@ private fun jsWebViewRuntimeBody(): String =
             sessionId,
             get lastReply() { return lastReply; },
             // Only notifications covered by a state snapshot may arrive after an idle reply.
+            // An ordered notification takes the registration Promise as its first argument.
+            // Only its call number crosses the bridge, so unrelated calls never delay cancellation.
             asNotification(callback, mode) {
                 if (mode === "cancellable") return callback.bind(cancellableNotificationReceiver);
                 if (mode === "ordered") return callback.bind(orderedNotificationReceiver);

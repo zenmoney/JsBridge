@@ -124,6 +124,82 @@ class JsEventLoopCancellationTest {
         }
 
     @Test
+    fun clearingAnIntervalDuringDelayConversionDoesNotRegisterIt() =
+        runTest {
+            withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                context
+                    .evaluateScript(
+                        """
+                        const previous = setImmediate(() => {});
+                        clearImmediate(previous);
+                        setInterval(() => {}, { valueOf() {
+                            clearInterval(previous + 1);
+                            return 100000;
+                        }});
+                        """.trimIndent(),
+                    ).close()
+                withTimeout(1_000) { loop.runAndComplete() }
+                assertEquals(emptyList(), view.nativeEvents)
+                assertEquals(0, view.blockingFunctionCalls)
+            }
+        }
+
+    @Test
+    fun aDelayedUnrelatedCallDoesNotDelayTimerCancellation() =
+        runTest {
+            withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                context.globalThis["native"] = JsFunction(context) { JsUndefined() }
+                val release = view.holdMessage { it.startsWith("""["f",""") }
+                context.evaluateScript("native(); clearInterval(setInterval(() => {}, 1))").close()
+                testScheduler.advanceTimeBy(5)
+                release()
+                withTimeout(1_000) { loop.run() }
+                assertEquals(0, view.blockingFunctionCalls)
+            }
+        }
+
+    @Test
+    fun timerCancellationWithoutOrderedNotificationsFollowsRegistration() =
+        runTest {
+            withTimerWebView(null) { context, loop, view ->
+                context.evaluateScript("delete $JS_RUNTIME_BRIDGE.asNotification").close()
+                loop.attachTo(context)
+                view.delayTimerNotifications = true
+                context.evaluateScript("clearInterval(setInterval(() => {}, 100000))").close()
+                assertEquals(listOf("schedule"), view.nativeEvents)
+                view.flushTimerNotifications()
+                withTimeout(1_000) { loop.run() }
+                assertEquals(listOf("schedule", "cancel"), view.nativeEvents)
+                assertEquals(0L, testScheduler.currentTime)
+                assertEquals(0, view.blockingFunctionCalls)
+            }
+        }
+
+    @Test
+    fun interruptedIdleCheckCannotLoseACancellationDeliveredBeforeRegistration() =
+        runTest {
+            withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                JsEngineContext().use { plugin ->
+                    loop.attachTo(plugin)
+                    val oldSnapshot = view.holdReply()
+                    val running = async { loop.run() }
+                    testScheduler.runCurrent()
+                    plugin.evaluateScript("setImmediate(() => {})").close()
+                    view.delayTimerNotifications = true
+                    context.evaluateScript("clearInterval(setInterval(() => {}, 100000))").close()
+                    assertEquals(listOf("schedule", "cancel"), view.nativeEvents.takeLast(2))
+                    view.onMessage(view.delayedNotifications.removeLast())
+                    oldSnapshot()
+                    testScheduler.runCurrent()
+                    view.flushTimerNotifications()
+                    withTimeout(1_000) { running.await() }
+                    assertEquals(0L, testScheduler.currentTime)
+                    assertEquals(0, view.blockingFunctionCalls)
+                }
+            }
+        }
+
+    @Test
     fun completionListenerRunsBeforeCallersOnOtherDispatchersResume() =
         runTest {
             val loop = JsEventLoop(StandardTestDispatcher(testScheduler))

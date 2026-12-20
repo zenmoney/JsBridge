@@ -62,7 +62,14 @@ internal fun eventLoopScript(
             // A cancellation can arrive before its registration. Preserve it across
             // child cancellation and include it in the next idle check.
             const notifyCancellation = runtime && typeof runtime.asNotification === "function"
-                ? runtime.asNotification(nativeTimerEvent, "ordered") : nativeTimerEvent;
+                ? runtime.asNotification(nativeTimerEvent, "ordered") : cancelAfterRegistration;
+            function cancelAfterRegistration(registration, event, id) {
+                // Without ordered delivery the cancellation must wait for registration.
+                if (registration && typeof registration.then === "function") {
+                    return registration.then(accepted => accepted && nativeTimerEvent(event, id));
+                }
+                return nativeTimerEvent(event, id);
+            }
             // cancelChildren() can discard a registration. Its acknowledgement cannot run user JS.
             const register = runtime && typeof runtime.asNotification === "function"
                 ? runtime.asNotification(nativeTimerEvent, "cancellable") : nativeTimerEvent;
@@ -77,14 +84,25 @@ internal fun eventLoopScript(
                     if ($asyncNotifications && isDisposed) throw new Error("JsEventLoop is closed");
                     const id = nextCallbackId();
                     shouldRepeat = Boolean(shouldRepeat);
-                    scheduled.set(id, { callback, args, shouldRepeat });
+                    const item = { callback, args, shouldRepeat };
+                    scheduled.set(id, item);
                     try {
-                        const result = register("schedule", id, Math.trunc(Number(delay)) || 0);
+                        // Converting an object can reenter clearInterval before any registration.
+                        const delayMs = Math.trunc(Number(delay)) || 0;
+                        if (!scheduled.has(id)) return id;
+                        const result = register("schedule", id, delayMs);
+                        item.registration = result || null;
                         // WebView resolves cancelled native calls with undefined. Rejecting them
                         // would let the rejection observer register another timer after shutdown.
                         if (result && typeof result.then === "function") {
                             result.then(
-                                accepted => { if (!accepted) scheduled.delete(id); },
+                                accepted => {
+                                    if (!accepted) scheduled.delete(id);
+                                    else {
+                                        const registered = scheduled.get(id);
+                                        if (registered) registered.registration = null;
+                                    }
+                                },
                                 () => scheduled.delete(id),
                             );
                         }
@@ -98,7 +116,12 @@ internal fun eventLoopScript(
                     if (typeof id !== "number") {
                         return;
                     }
-                    if (scheduled.delete(id)) ignoreRejection(notifyCancellation("cancel", id));
+                    const item = scheduled.get(id);
+                    if (!item) return;
+                    scheduled.delete(id);
+                    if (item.registration !== undefined) {
+                        ignoreRejection(notifyCancellation(item.registration, "cancel", id));
+                    }
                 },
                 run(id) {
                     const item = scheduled.get(id);

@@ -126,6 +126,10 @@ by the timer are reported by `run()`.
 Cancelling a timer job releases its JavaScript callback even when the loop
 stays open. A WebView receives the IDs of timers cancelled together in one
 asynchronous call. Timers cleared by JavaScript need no such call.
+If the page clears a timer before its registration is acknowledged, the bridge
+includes the registration's call number in the cancellation. A cancellation
+delivered first waits only for that registration. Completed timers need no
+record in the loop.
 
 Local engines drain Promise jobs before a top-level script or function call
 returns. A nested run waits for the outermost call to finish before executing

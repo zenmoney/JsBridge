@@ -1,7 +1,6 @@
 package app.zenmoney.jsbridge.eventloop
 
 import androidx.collection.MutableIntObjectMap
-import androidx.collection.MutableIntSet
 import app.zenmoney.jsbridge.JsBoolean
 import app.zenmoney.jsbridge.JsContext
 import app.zenmoney.jsbridge.JsEventLoopPolicies
@@ -81,7 +80,6 @@ internal class JsEventLoopBinding(
 
     private val timerJobs = MutableIntObjectMap<Job>(0)
     private var cancelledTimerIds: StringBuilder? = null
-    private val cancelledBeforeRegistration = MutableIntSet(0)
     private val timerLock = Mutex()
     private var queueRevision = 0L
     var idleCheckFailure: Throwable? = null
@@ -252,7 +250,6 @@ internal class JsEventLoopBinding(
                         }
                     idleCheckFailure = queued.exceptionOrNull()
                     idleCheck = IdleCheck.NONE
-                    if (queued.isSuccess) cancelledBeforeRegistration.clear()
                     host.onIdleCheckResult(this, queued.getOrNull())
                 }
         } catch (error: Exception) {
@@ -277,7 +274,6 @@ internal class JsEventLoopBinding(
         timerJobs.forEachValue { it.cancel() }
         timerJobs.clear()
         cancelledTimerIds = null
-        cancelledBeforeRegistration.clear()
         tickFunction?.close()
         disposeFunction?.use { dispose ->
             // A successful run has already drained replacement queues. Avoid another page request.
@@ -319,7 +315,6 @@ internal class JsEventLoopBinding(
         id: Int,
         delayMs: Long,
     ) {
-        if (cancelledBeforeRegistration.remove(id)) return
         val owner = host.requireTimerScope()
         // Register on the owner thread before the first suspension. Even immediate
         // cancelChildren() will now execute the cleanup in finally.
@@ -382,12 +377,7 @@ internal class JsEventLoopBinding(
 
                         "cancel" -> {
                             val id = it[1].int
-                            val timer = timerJobs.remove(id)
-                            if (timer != null) {
-                                timer.cancel()
-                            } else if (context.hasAsyncNativeCallbacks) {
-                                cancelledBeforeRegistration.add(id)
-                            }
+                            timerJobs.remove(id)?.cancel()
                         }
 
                         else -> {
