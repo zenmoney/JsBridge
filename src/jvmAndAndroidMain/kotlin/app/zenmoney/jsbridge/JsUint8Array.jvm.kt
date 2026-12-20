@@ -14,7 +14,7 @@ internal class JsUint8ArrayImpl(
 ) : JsObjectImpl(context, v8Value),
     JsUint8Array {
     override val size: Int
-        get() = context.core.withNativeCall { (v8Value as V8ValueTypedArray).byteLength }
+        get() = context.withNativeCall { (v8Value as V8ValueTypedArray).byteLength }
 
     override fun toByteArray(): ByteArray {
         val contextCore = context.core

@@ -425,6 +425,11 @@ abstract class JsContextTest {
         }
 
     @Test
+    fun preservesWhitespaceInsideMultilineStringsAndTrailingComments() {
+        assertEquals("a\n  b", context.evaluateScript("`a\n  b` // trailing comment").use { it.string })
+    }
+
+    @Test
     fun globalObjectEqualsGlobalThis() {
         val thiz = context.evaluateScript("this")
         val globalThis = context.evaluateScript("globalThis")

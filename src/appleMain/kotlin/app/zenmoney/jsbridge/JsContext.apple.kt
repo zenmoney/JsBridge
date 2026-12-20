@@ -116,8 +116,6 @@ actual class JsEngineContext :
         evaluateScript(jsPromiseRejectionTrackingScript).close()
     }
 
-    private var lastException: Throwable? = null
-
     private var jsCallFunction: JSValue? =
         jsContext.evaluateScript(
             """
@@ -132,8 +130,26 @@ actual class JsEngineContext :
     private var jsBoolean: JSValue? = jsContext.evaluateScript("Boolean")!!
     private var jsBooleanValueOf: JSValue? = jsContext.evaluateScript("Function.prototype.call.bind(Boolean.prototype.valueOf)")!!
     private var jsDate: JSValue? = jsContext.evaluateScript("Date")!!
-    private var jsDefineProperty: JSValue? = jsContext.evaluateScript("Object.defineProperty")!!
-    private var jsError: JSValue? = jsContext.evaluateScript("Error")!!
+
+    // Keep the native cause alive for exactly as long as its JS error, including across Promise jobs.
+    private var jsCreateError: JSValue? =
+        jsContext.evaluateScript(
+            """
+            (Error => {
+                const causes = new WeakMap();
+                const set = causes.set.bind(causes);
+                function createError(message, cause) {
+                    const error = new Error(message);
+                    set(error, cause);
+                    return error;
+                }
+                createError.causeOf = causes.get.bind(causes);
+                return createError;
+            })(Error)
+            """.trimIndent(),
+        )!!
+    private var jsCauseOf: JSValue? = jsCreateError!!.objectForKeyedSubscript("causeOf")!!
+
     private var jsNumber: JSValue? = jsContext.evaluateScript("Number")!!
     private var jsPromise: JSValue? = jsContext.evaluateScript("Promise")!!
     private var jsString: JSValue? = jsContext.evaluateScript("String")!!
@@ -178,46 +194,54 @@ actual class JsEngineContext :
         )!!
 
     @Throws(JsException::class)
-    actual override fun evaluateScript(script: String): JsValue {
-        val jsValue = jsContext.evaluateScript(script)
-        throwExceptionIfNeeded()
-        return createValue(jsValue)
-    }
+    actual override fun evaluateScript(script: String): JsValue =
+        withNativeCall {
+            val jsValue = jsContext.evaluateScript(script)
+            throwExceptionIfNeeded()
+            createValue(jsValue)
+        }
 
     @Throws(JsException::class)
     actual override fun callFunction(
         f: JsFunction,
         args: List<JsValue>,
         thiz: JsValue,
-    ): JsValue {
-        val jsValue =
-            jsCallFunction.checkNotNull().callWithArguments(
-                ArrayList<JSValue>(args.size + 2).apply {
-                    add((f as JsFunctionImpl).jsValue)
-                    add((thiz as JsValueImpl).jsValue)
-                    args.forEach { add((it as JsValueImpl).jsValue) }
-                },
-            )
-        throwExceptionIfNeeded()
-        return createValue(jsValue)
-    }
+    ): JsValue =
+        withNativeCall {
+            val jsValue =
+                jsCallFunction.checkNotNull().callWithArguments(
+                    ArrayList<JSValue>(args.size + 2).apply {
+                        add((f as JsFunctionImpl).jsValue)
+                        add((thiz as JsValueImpl).jsValue)
+                        args.forEach { add((it as JsValueImpl).jsValue) }
+                    },
+                )
+            throwExceptionIfNeeded()
+            createValue(jsValue)
+        }
 
     @Throws(JsException::class)
     actual override fun callFunctionAsConstructor(
         f: JsFunction,
         args: List<JsValue>,
-    ): JsValue {
-        val jsValue =
-            (f as JsFunctionImpl).jsValue.constructWithArguments(args.map { (it as JsValueImpl).jsValue })
-        throwExceptionIfNeeded()
-        return createValue(jsValue)
-    }
+    ): JsValue =
+        withNativeCall {
+            val jsValue =
+                (f as JsFunctionImpl).jsValue.constructWithArguments(args.map { (it as JsValueImpl).jsValue })
+            throwExceptionIfNeeded()
+            createValue(jsValue)
+        }
 
     private fun throwExceptionIfNeeded() {
         val e = jsContext.exception
         if (e != null) {
             jsContext.exception = null
-            throw createException(e)
+            try {
+                throw createException(e)
+            } finally {
+                // A throwing getter can leave a second exception on the JSContext.
+                jsContext.exception = null
+            }
         }
     }
 
@@ -256,7 +280,7 @@ actual class JsEngineContext :
         JsObjectImpl(this, createJsError(exception))
             .also { registerValue(it) }
 
-    actual override fun createException(error: JsValue): JsException = createException((error as JsValueImpl).jsValue)
+    actual override fun createException(error: JsValue): JsException = withNativeCall { createException((error as JsValueImpl).jsValue) }
 
     private fun createException(error: JSValue): JsException =
         JsException(
@@ -273,9 +297,7 @@ actual class JsEngineContext :
                     it.toString_() ?: it.toString()
                 }
             },
-            lastException
-                ?.takeIf { error.isObject && error.objectForKeyedSubscript("appZenmoneyException")?.toInt32() == it.hashCode() }
-                ?.also { lastException = null },
+            if (error.isObject) jsCauseOf.checkNotNull().callWithArguments(listOf(error))?.toObject() as? Throwable else null,
             (if (error.isObject) error.toDictionary()?.mapKeys { it.key.toString() } else null) ?: emptyMap(),
             error
                 .takeIf { it.isObject }
@@ -287,43 +309,25 @@ actual class JsEngineContext :
         )
 
     private fun createJsError(exception: Throwable): JSValue {
-        lastException = exception
         val message = exception.message?.ifBlank { null } ?: exception.toString()
-        val jsError =
-            jsError.checkNotNull().constructWithArguments(
-                listOf(
-                    JSValue.valueWithObject(message, jsContext)!!,
-                ),
-            )!!
-        jsDefineProperty.checkNotNull().callWithArguments(
-            listOf(
-                jsError,
-                "appZenmoneyException",
-                mapOf(
-                    "enumerable" to false,
-                    "value" to exception.hashCode(),
-                ),
-            ),
-        )
-        return jsError
+        return jsCreateError.checkNotNull().callWithArguments(listOf(message, exception))!!
     }
 
     actual override fun createFunction(value: JsFunctionScope.(args: List<JsValue>) -> JsValue): JsFunction {
-        val f: () -> JSValue = {
-            jsFunctionScoped(this) {
-                val context = context as JsEngineContext
-                (
-                    try {
-                        _thiz = context.createValue(JSContext.currentThis()).autoClose()
-                        value(
-                            this,
-                            JSContext.currentArguments()?.map { context.createValue(it).autoClose() } ?: emptyList(),
-                        )
-                    } catch (e: Exception) {
-                        context.jsContext.exception = context.createJsError(e)
-                        context.UNDEFINED
-                    } as JsValueImpl
-                ).jsValue
+        // A callback can close the context while JavaScriptCore still needs its return value.
+        // Keep the raw undefined alive for this frame, without retaining it in the block.
+        val f: () -> JSValue = callback@{
+            if (core.isClosed) return@callback JSValue.valueWithUndefinedInContext(JSContext.currentContext()!!)!!
+            val undefined = (UNDEFINED as JsValueImpl).jsValue
+            try {
+                jsFunctionScoped(this) {
+                    _thiz = createValue(JSContext.currentThis()).autoClose()
+                    val result = value(this, JSContext.currentArguments()?.map { createValue(it).autoClose() } ?: emptyList())
+                    if (core.isClosed) undefined else (result as JsValueImpl).jsValue
+                }
+            } catch (e: Exception) {
+                if (!core.isClosed) jsContext.exception = createJsError(e)
+                undefined
             }
         }
         return JsFunctionImpl(
@@ -355,10 +359,12 @@ actual class JsEngineContext :
             .also { registerValue(it) }
 
     actual override fun createPromise(executor: JsScope.(resolve: JsFunction, reject: JsFunction) -> Unit): JsPromise =
-        createPromise(executor) {
-            val promise = jsPromise.checkNotNull().constructWithArguments(listOf((it as JsFunctionImpl).jsValue))
-            throwExceptionIfNeeded()
-            JsPromiseImpl(this, promise!!).also { registerValue(it) }
+        withNativeCall {
+            createPromise(executor) {
+                val promise = jsPromise.checkNotNull().constructWithArguments(listOf((it as JsFunctionImpl).jsValue))
+                throwExceptionIfNeeded()
+                JsPromiseImpl(this, promise!!).also { registerValue(it) }
+            }
         }
 
     actual override fun createString(value: String): JsString = createValue(value) as JsString
@@ -475,10 +481,11 @@ actual class JsEngineContext :
             }
         }.also { registerValue(it) }
 
-    actual override fun <T : JsValue> createValueAlias(value: T): T {
-        @Suppress("UNCHECKED_CAST")
-        return createValue((value as JsValueImpl).jsValue) as T
-    }
+    actual override fun <T : JsValue> createValueAlias(value: T): T =
+        withNativeCall {
+            @Suppress("UNCHECKED_CAST")
+            createValue((value as JsValueImpl).jsValue) as T
+        }
 
     internal fun registerValue(value: JsValue) {
         core.addValue(value)
@@ -495,8 +502,8 @@ actual class JsEngineContext :
             jsBoolean = null
             jsBooleanValueOf = null
             jsDate = null
-            jsDefineProperty = null
-            jsError = null
+            jsCreateError = null
+            jsCauseOf = null
             jsNumber = null
             jsPromise = null
             jsString = null
@@ -509,10 +516,10 @@ actual class JsEngineContext :
     actual override fun getObjectValue(
         obj: JsArray,
         index: Int,
-    ): JsValue = createValue((obj as JsArrayImpl).jsValue.valueAtIndex(index.toULong()))
+    ): JsValue = withNativeCall { createValue((obj as JsArrayImpl).jsValue.valueAtIndex(index.toULong())) }
 
     actual override fun getObjectValue(
         obj: JsObject,
         key: String,
-    ): JsValue = createValue((obj as JsObjectImpl).jsValue.objectForKeyedSubscript(key))
+    ): JsValue = withNativeCall { createValue((obj as JsObjectImpl).jsValue.objectForKeyedSubscript(key)) }
 }

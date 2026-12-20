@@ -16,10 +16,14 @@ internal open class JsObjectImpl(
     jsValue: JSValue,
 ) : JsValueImpl(context, jsValue),
     JsObject {
+    override fun toString(): String = context.withNativeCall { super.toString() }
+
     override fun set(
         key: String,
         value: JsValue?,
     ) {
-        jsValue.setObject(((value ?: context.NULL) as JsValueImpl).jsValue, key)
+        context.withNativeCall {
+            jsValue.setObject(((value ?: context.NULL) as JsValueImpl).jsValue, key)
+        }
     }
 }

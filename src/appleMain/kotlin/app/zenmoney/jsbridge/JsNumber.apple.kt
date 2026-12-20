@@ -31,5 +31,5 @@ internal class JsNumberObjectImpl(
     jsValue: JSValue,
 ) : JsObjectImpl(context, jsValue),
     JsNumberObject {
-    override fun toNumber(): Number = jsValue.toDouble()
+    override fun toNumber(): Number = context.withNativeCall { jsValue.toDouble() }
 }

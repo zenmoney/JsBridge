@@ -10,8 +10,24 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertSame
 
 class JsEngineValueConversionTest {
+    @Test
+    fun nativeCausesFollowTheErrorObjectsAcrossCalls() {
+        JsEngineContext().use { context ->
+            val first = IllegalStateException("same message")
+            val second = IllegalStateException("same message")
+            context.globalThis["fail"] = JsFunction(context) { throw if (it.first().boolean) first else second }
+            context.evaluateScript("for (const k of [true, false]) { try { fail(k) } catch (e) { globalThis[k] = e; } }").close()
+            for ((key, cause) in listOf(true to first, false to second, true to first)) {
+                val error = assertFailsWith<JsException> { context.evaluateScript("throw globalThis[$key]").close() }
+                assertSame(cause, error.cause)
+                assertEquals(emptyMap(), error.data)
+            }
+        }
+    }
+
     @Test
     fun closedContextReportsItsIdForScriptsAndCachedConstructors() {
         val context = JsEngineContext()

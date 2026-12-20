@@ -22,6 +22,199 @@ class JsEngineContextTest : JsContextTest() {
     override fun createContext(): JsContext = JsContext()
 
     @Test
+    fun scriptAndFunctionDrainPromiseJobsBeforeReturning() {
+        var completed = 0
+        context.globalThis["reachedEnd"] =
+            JsFunction(context) {
+                completed++
+                JsUndefined()
+            }
+        val script =
+            """
+            () => {
+                let chain = Promise.resolve();
+                for (let i = 0; i < 4096; ++i) chain = chain.then(() => {});
+                chain.then(() => reachedEnd());
+            }
+            """.trimIndent()
+        context.evaluateScript("($script)()").use { assertEquals(1, completed) }
+        jsScoped(context) {
+            val function = eval("($script)") as JsFunction
+            function()
+            assertEquals(2, completed)
+        }
+    }
+
+    @Test
+    fun scriptsCanDeclareAndReturnTheirOwnExceptionMarkerName() {
+        jsScoped(context) {
+            val declared = assertIs<JsFunction>(eval("var __appZenmoneyThrown = x => x + 1; __appZenmoneyThrown"))
+            assertEquals(42, declared(JsNumber(41)).int)
+            val read = assertIs<JsFunction>(eval("() => __appZenmoneyThrown"))
+            assertEquals(declared, read())
+            assertEquals("outer", assertFailsWith<JsException> { eval("throw new Error('outer')") }.message)
+            assertFailsWith<JsException> { eval("throw undefined") }
+        }
+    }
+
+    @Test
+    fun microtaskEvaluationsPreserveTheOuterScriptException() {
+        var nestedError: Throwable? = null
+        context.globalThis["nested"] =
+            JsFunction(context) {
+                nestedError = runCatching { eval("throw new Error('inner')") }.exceptionOrNull()
+                eval("42")
+            }
+        val outer =
+            assertFailsWith<JsException> {
+                context.evaluateScript("Promise.resolve().then(() => nested()); throw new Error('outer')").close()
+            }
+        assertEquals("inner", assertIs<JsException>(nestedError).message)
+        assertEquals("outer", outer.message)
+        assertEquals(42, context.evaluateScript("42").use { it.int })
+    }
+
+    @Test
+    fun aCaughtNativeFailureInAMicrotaskDoesNotReplaceTheScriptFailure() {
+        val outer = IllegalStateException("same message")
+        val inner = IllegalStateException("same message")
+        context.globalThis["outer"] = JsFunction(context) { throw outer }
+        context.globalThis["inner"] = JsFunction(context) { throw inner }
+        val microtask = "Promise.resolve().then(() => { try { inner() } catch (_) {} });"
+        val error =
+            assertFailsWith<JsException> {
+                context.evaluateScript("$microtask outer()").close()
+            }
+        assertSame(outer, error.cause)
+        val scriptError =
+            assertFailsWith<JsException> {
+                context.evaluateScript("$microtask throw new Error('same message')").close()
+            }
+        assertEquals(null, scriptError.cause)
+    }
+
+    @Test
+    fun nativePromiseRejectionKeepsItsCauseAfterTheScriptThrows() =
+        runTest {
+            val loop = JsEventLoop(coroutineContext).apply { attachTo(context) }
+            try {
+                val outer = IllegalStateException("async")
+                val inner = IllegalStateException("async")
+                context.globalThis["outer"] = JsFunction(context) { throw outer }
+                context.globalThis["inner"] = JsFunction(context) { throw inner }
+                jsScoped(context) {
+                    val script = "globalThis.pending = Promise.resolve().then(() => inner());"
+                    val scriptError = assertFailsWith<JsException> { eval("$script throw new Error('outer')") }
+                    assertEquals(null, scriptError.cause)
+                    assertSame(inner, assertFailsWith<JsException> { eval("pending").await() }.cause)
+                    val nativeError = assertFailsWith<JsException> { eval("$script outer()") }
+                    assertSame(outer, nativeError.cause)
+                    assertSame(inner, assertFailsWith<JsException> { eval("pending").await() }.cause)
+                    var caught: JsException? = null
+                    context.globalThis["onFailure"] =
+                        JsFunction { args ->
+                            caught = JsException(args.first())
+                            JsUndefined()
+                        }
+                    val rethrown = assertFailsWith<JsException> { eval("$script pending.catch(onFailure); outer()") }
+                    assertSame(outer, rethrown.cause)
+                    assertSame(inner, caught?.cause)
+                }
+            } finally {
+                loop.cancel()
+            }
+        }
+
+    @Test
+    fun microtaskEvaluationsKeepEachNativeExceptionCause() {
+        val outer = IllegalStateException("outer failure")
+        val inner = IllegalStateException("inner failure")
+        var nestedFailure: Throwable? = null
+        context.globalThis["outer"] = JsFunction(context) { throw outer }
+        context.globalThis["inner"] = JsFunction(context) { throw inner }
+        context.globalThis["nested"] =
+            JsFunction(context) {
+                nestedFailure = runCatching { eval("inner()") }.exceptionOrNull()
+                JsUndefined()
+            }
+        val script = "Promise.resolve().then(() => nested()); outer()"
+        jsScoped(context) {
+            val function = eval("() => { $script }") as JsFunction
+            for (invoke in listOf<() -> Unit>({ eval(script) }, { function() })) {
+                nestedFailure = null
+                val error = assertFailsWith<JsException> { invoke() }
+                assertSame(inner, assertIs<JsException>(nestedFailure).cause)
+                assertSame(outer, error.cause)
+            }
+        }
+    }
+
+    @Test
+    fun nestedScriptCanThrowANativeErrorCreatedInItsCaller() {
+        val failure = IllegalStateException("native cause")
+        var nestedFailure: Throwable? = null
+        context.globalThis["nested"] =
+            JsFunction(context) {
+                context.globalThis["savedError"] = JsObject(failure)
+                nestedFailure = runCatching { eval("throw savedError") }.exceptionOrNull()
+                JsUndefined()
+            }
+        context.evaluateScript("nested()").close()
+        assertSame(failure, assertIs<JsException>(nestedFailure).cause)
+        val unrelated = assertFailsWith<JsException> { context.evaluateScript("throw new Error('native cause')").close() }
+        assertEquals(null, unrelated.cause)
+    }
+
+    @Test
+    fun nestedFunctionCanRethrowAnErrorFromANativeCallback() {
+        val failure = IllegalStateException("native cause")
+        var nestedFailure: Throwable? = null
+        jsScoped(context) {
+            val rethrow = eval("error => { throw error }") as JsFunction
+            context.globalThis["fail"] = JsFunction { throw failure }
+            context.globalThis["forward"] =
+                JsFunction { args ->
+                    nestedFailure = runCatching { rethrow(args.first()) }.exceptionOrNull()
+                    JsUndefined()
+                }
+            eval("try { fail() } catch (error) { forward(error) }")
+        }
+        assertSame(failure, assertIs<JsException>(nestedFailure).cause)
+    }
+
+    @Test
+    fun nestedJsErrorWithSameMessageDoesNotConsumeTheOuterNativeCause() {
+        val failure = IllegalStateException("same message")
+        var nestedFailure: Throwable? = null
+        context.globalThis["outer"] = JsFunction(context) { throw failure }
+        context.globalThis["nested"] =
+            JsFunction(context) {
+                nestedFailure = runCatching { eval("throw new Error('same message')") }.exceptionOrNull()
+                JsUndefined()
+            }
+        val error =
+            assertFailsWith<JsException> {
+                context.evaluateScript("Promise.resolve().then(() => nested()); outer()").close()
+            }
+        assertEquals(null, assertIs<JsException>(nestedFailure).cause)
+        assertSame(failure, error.cause)
+    }
+
+    @Test
+    fun closingAnEngineInACallbackDoesNotReadTheReleasedResult() {
+        JsEngineContext().use { engine ->
+            engine.globalThis["closeEngine"] =
+                JsFunction(engine) {
+                    val result = JsNumber(42)
+                    engine.close()
+                    result
+                }
+            val failure = assertFailsWith<JsContextClosedException> { engine.evaluateScript("closeEngine()").close() }
+            assertEquals(engine.id, failure.contextId)
+        }
+    }
+
+    @Test
     fun closingAfterResolveDoesNotReturnAClosedValue() = assertCloseAfterResolve("42", null)
 
     @Test
@@ -65,7 +258,7 @@ class JsEngineContextTest : JsContextTest() {
         val failure = IllegalStateException("Runtime disposal failed")
         val thrown =
             assertFailsWith<IllegalStateException> {
-                core.close { core.afterNativeCalls { throw failure } }
+                core.close { core.closeRuntimeAfterNativeCalls { throw failure } }
             }
         assertSame(failure, thrown)
     }
@@ -79,7 +272,7 @@ class JsEngineContextTest : JsContextTest() {
         val thrown =
             assertFailsWith<IllegalArgumentException> {
                 core.withNativeCall {
-                    core.close { core.afterNativeCalls { throw cleanupFailure } }
+                    core.close { core.closeRuntimeAfterNativeCalls { throw cleanupFailure } }
                     val cleanup = core.closeAsync()
                     assertFalse(cleanup.isCompleted)
                     cleanup.invokeOnCompletion { reported = it }

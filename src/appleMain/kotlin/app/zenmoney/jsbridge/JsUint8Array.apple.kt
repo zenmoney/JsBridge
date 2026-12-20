@@ -16,10 +16,12 @@ internal class JsUint8ArrayImpl(
 ) : JsObjectImpl(context, jsValue),
     JsUint8Array {
     override val size: Int
-        get() = jsValue.objectForKeyedSubscript("byteLength")?.toInt32() ?: 0
+        get() = context.withNativeCall { jsValue.objectForKeyedSubscript("byteLength")?.toInt32() ?: 0 }
 
     override fun toByteArray(): ByteArray =
-        ByteArray(size) {
-            jsValue.valueAtIndex(it.toULong())!!.toInt32().toByte()
+        context.withNativeCall {
+            ByteArray(size) {
+                jsValue.valueAtIndex(it.toULong())!!.toInt32().toByte()
+            }
         }
 }

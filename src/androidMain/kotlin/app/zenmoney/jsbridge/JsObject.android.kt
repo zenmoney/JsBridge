@@ -18,13 +18,13 @@ internal open class JsObjectImpl(
     val v8Object: V8Object
         get() = v8Value as V8Object
 
-    override fun toString(): String = context.core.withNativeCall { super.toString() }
+    override fun toString(): String = context.withNativeCall { super.toString() }
 
     override fun set(
         key: String,
         value: JsValue?,
     ) {
-        context.core.withNativeCall {
+        context.withNativeCall {
             if (value == null || value == context.NULL) {
                 v8Object.addNull(key)
                 return@withNativeCall

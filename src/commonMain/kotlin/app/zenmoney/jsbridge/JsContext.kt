@@ -401,6 +401,7 @@ internal inline fun <T> JsContext.runIfOpen(block: () -> T): T? {
 
 internal class JsContextCore(
     private val context: JsContext,
+    val nativeExceptions: JsNativeExceptionState? = null,
 ) {
     private companion object {
         const val STATE_ACTIVE = 0
@@ -423,7 +424,8 @@ internal class JsContextCore(
     private val state = AtomicInt(STATE_ACTIVE)
     private val isCloseCleanupStarted = AtomicInt(0)
     private var nativeCallDepth = 0
-    private var afterNativeCallsAction: (() -> Unit)? = null
+    private var deferredActions: ArrayDeque<() -> Unit>? = null
+    private var isDrainingActions = false
     private val closeHandlersLock = Lock()
     private val closeHandlers = linkedSetOf<CloseHandler>()
 
@@ -459,31 +461,83 @@ internal class JsContextCore(
         return checkNotNull(eventLoop) { "JsContext has no event loop attached" }
     }
 
-    // A native call can re-enter JS or close the context. Never publish a result after close.
+    val isInNativeCall: Boolean get() = nativeCallDepth > 0
+    val shouldDeferNativeAction: Boolean get() = isInNativeCall || isDrainingActions
+
+    // A native call can re-enter JS or close the context. JsValue results must be new
+    // wrappers or context singletons so they can be released if delivery fails.
     inline fun <T> withNativeCall(block: () -> T): T {
         checkOpen()
         nativeCallDepth++
-        try {
-            return block().also { checkOpen() }
-        } finally {
-            if (--nativeCallDepth == 0) {
-                afterNativeCallsAction?.let { action ->
-                    afterNativeCallsAction = null
-                    action()
-                }
+        var failure: Throwable? = null
+        var deferredFailure: Throwable? = null
+        val result =
+            try {
+                block()
+            } catch (error: Throwable) {
+                failure = error
+                throw error
+            } finally {
+                if (--nativeCallDepth == 0) deferredFailure = drainDeferredActions(failure)
             }
-        }
+        deferredFailure?.let { throwDeferredFailure(it, result) }
+        checkOpen()
+        return result
     }
 
-    /** Runs the final part of cleanup now or when the outermost native call returns. */
-    fun afterNativeCalls(action: () -> Unit): Deferred<Unit>? {
-        if (nativeCallDepth == 0) {
+    private fun throwDeferredFailure(
+        error: Throwable,
+        result: Any?,
+    ): Nothing {
+        if (result is JsValue && !result.isClosed && !result.isSingleton()) {
+            runCatching { result.close() }.exceptionOrNull()?.let(error::addSuppressed)
+        }
+        throw error
+    }
+
+    /** Reentrant calls append to the same queue, after previously registered actions. */
+    fun afterNativeCalls(action: () -> Unit) {
+        if (!shouldDeferNativeAction) {
             action()
+            return
+        }
+        val actions = deferredActions ?: ArrayDeque<() -> Unit>().also { deferredActions = it }
+        actions.addLast(action)
+    }
+
+    private fun drainDeferredActions(callFailure: Throwable?): Throwable? {
+        val actions = deferredActions ?: return null
+        if (isDrainingActions) return null
+        isDrainingActions = true
+        var failure = callFailure
+        try {
+            // One failed callback must not prevent the remaining callbacks or runtime cleanup.
+            while (actions.isNotEmpty()) {
+                try {
+                    actions.removeFirst().invoke()
+                } catch (error: Throwable) {
+                    if (failure == null) {
+                        failure = error
+                    } else if (error !== failure) {
+                        failure.addSuppressed(error)
+                    }
+                }
+            }
+        } finally {
+            isDrainingActions = false
+            deferredActions = null
+        }
+        return failure
+    }
+
+    /** Only runtime cleanup needs a separate result for closeAsync() after close() returns. */
+    fun closeRuntimeAfterNativeCalls(close: () -> Unit): Deferred<Unit>? {
+        if (!shouldDeferNativeAction) {
+            close()
             return null
         }
-        // The original close() will have returned by then. Report failures through closeAsync().
         val completion = CompletableDeferred<Unit>()
-        afterNativeCallsAction = { completion.completeWith(runCatching(action)) }
+        afterNativeCalls { completion.completeWith(runCatching(close)) }
         return completion
     }
 
