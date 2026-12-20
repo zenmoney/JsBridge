@@ -149,6 +149,13 @@ Plugin timers and pending Promises do not poll unrelated WebViews. Explicit
 JavaScript calls and turns with ready callbacks are synchronous. The WebView
 bridge can include work queued by a direct Promise continuation in the same
 turn's reply. Other runtimes can return immediately and signal new work later.
+WebView script replies can confirm work before the original wakeup reaches
+the dispatcher. Wakeups carry the last reply ID seen by the page so the loop
+can recognize work posted after a script or a native reply. The dispatcher
+processes posted cancellations before the next turn. When an earlier wakeup
+still needs confirmation, the loop checks
+the queue asynchronously while other contexts continue to run. A nested
+check also waits for the current script to finish, including script preparation.
 
 Before waiting for observed callbacks or returning, the loop checks each
 initialized WebView asynchronously. The reply includes queue and observer

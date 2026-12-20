@@ -42,6 +42,7 @@ internal enum class JsWebViewProtocolCode(
 
     CALLBACK_RUNTIME_READY("i"),
     CALLBACK_RESULT("r"),
+    CALLBACK_READY_RESULT("q"),
     CALLBACK_RETAINED_RESULT("R"),
     CALLBACK_ERROR("e"),
     CALLBACK_EXCEPTION("j"),
@@ -313,6 +314,11 @@ internal value class JsWebViewProtocolHandle private constructor(
 
 internal sealed interface JsWebViewReply
 
+/** A blocking script can confirm a turn before its notification reaches the owner. */
+internal class JsWebViewReadyResult(
+    val value: JsWebViewProtocolValue,
+) : JsWebViewReply
+
 /** A dispatched call keeps its object alive until the dispatcher accepts or discards the reply. */
 internal class JsWebViewRetainedResult(
     val handle: JsWebViewProtocolHandle,
@@ -472,6 +478,7 @@ internal class JsWebViewMessageHandler(
 
         when (type) {
             JsWebViewProtocolCode.CALLBACK_RESULT,
+            JsWebViewProtocolCode.CALLBACK_READY_RESULT,
             JsWebViewProtocolCode.CALLBACK_RETAINED_RESULT,
             JsWebViewProtocolCode.CALLBACK_ERROR,
             JsWebViewProtocolCode.CALLBACK_SCRIPT_WRAPPED,
@@ -491,6 +498,8 @@ internal class JsWebViewMessageHandler(
                     val reply =
                         if (type == JsWebViewProtocolCode.CALLBACK_RETAINED_RESULT) {
                             JsWebViewRetainedResult(value.decodeHandle().also { check(it.handle != 0) })
+                        } else if (type == JsWebViewProtocolCode.CALLBACK_READY_RESULT) {
+                            JsWebViewReadyResult(value)
                         } else {
                             value
                         }
@@ -605,6 +614,7 @@ private fun String.decodePackedProtocolCallbackType(startIndex: Int): Long {
         when (this[index + 1]) {
             JsWebViewProtocolCode.CALLBACK_RUNTIME_READY.value[0] -> JsWebViewProtocolCode.CALLBACK_RUNTIME_READY
             JsWebViewProtocolCode.CALLBACK_RESULT.value[0] -> JsWebViewProtocolCode.CALLBACK_RESULT
+            JsWebViewProtocolCode.CALLBACK_READY_RESULT.value[0] -> JsWebViewProtocolCode.CALLBACK_READY_RESULT
             JsWebViewProtocolCode.CALLBACK_RETAINED_RESULT.value[0] -> JsWebViewProtocolCode.CALLBACK_RETAINED_RESULT
             JsWebViewProtocolCode.CALLBACK_ERROR.value[0] -> JsWebViewProtocolCode.CALLBACK_ERROR
             JsWebViewProtocolCode.CALLBACK_EXCEPTION.value[0] -> JsWebViewProtocolCode.CALLBACK_EXCEPTION
@@ -757,6 +767,11 @@ private fun jsWebViewRuntimeBody(): String =
         const orderedNotificationReceiver = {};
         const cancellableNotificationReceiver = {};
         const deferredResults = new WeakMap();
+        let probeWork = null;
+        // A wakeup can overtake a script reply, or reach native after a later
+        // script has cancelled it. Use existing IDs to tell the two orders apart.
+        // Positive IDs identify script results, negative IDs identify native replies.
+        let lastReply = 0;
 
         objectByHandle.set(0, globalThis);
         handleByObject.set(globalThis, 0);
@@ -1005,7 +1020,8 @@ private fun jsWebViewRuntimeBody(): String =
                         if (disposed) throw new Error(contextClosedMessage);
                         const orderedNotification = this === orderedNotificationReceiver;
                         const cancellableNotification = this === cancellableNotificationReceiver;
-                        const thiz = orderedNotification || cancellableNotification || this === notificationReceiver ? globalThis : this;
+                        const notification = orderedNotification || cancellableNotification || this === notificationReceiver;
+                        const thiz = notification ? globalThis : this;
                         return new Promise((resolve, reject) => {
                             const jsCallbackId = nextJsCallbackId++;
                             const callbackHandles = [];
@@ -1014,7 +1030,7 @@ private fun jsWebViewRuntimeBody(): String =
                                 const encodedThis = encode(thiz, callbackHandles);
                                 const encodedArgs = encodeAsList(args, callbackHandles);
                                 retainCallbackHandles(callbackHandles);
-                                pendingJsCallbacks.set(jsCallbackId, { resolve, reject, handles: callbackHandles });
+                                pendingJsCallbacks.set(jsCallbackId, { resolve, reject, handles: callbackHandles, notification });
                                 // Number calls that must precede an idle reply. Encoding can reenter this function
                                 // or fail, and a failed post must leave no gap for the next idle check.
                                 if (this !== notificationReceiver) call = ++postedCalls;
@@ -1078,10 +1094,12 @@ private fun jsWebViewRuntimeBody(): String =
             }
         }
 
-        function postResult(id, result, handles, afterCall, dispatched) {
+        function postResult(id, result, handles, afterCall, dispatched, ready) {
+            if (!dispatched) lastReply = id;
             // While delivery waits for earlier calls another wrapper can release the same object.
             const hold = dispatched && handles.length;
-            const tag = hold ? '${JsWebViewProtocolCode.CALLBACK_RETAINED_RESULT.toJson()}' : '${JsWebViewProtocolCode.CALLBACK_RESULT.toJson()}';
+            const tag = ready === true ? '${JsWebViewProtocolCode.CALLBACK_READY_RESULT.toJson()}'
+                : hold ? '${JsWebViewProtocolCode.CALLBACK_RETAINED_RESULT.toJson()}' : '${JsWebViewProtocolCode.CALLBACK_RESULT.toJson()}';
             if (hold) retainHandle(handles[0]);
             try {
                 post('[' + tag + ',' + id + ',' + result + (afterCall ? ',' + afterCall : '') + ']');
@@ -1093,9 +1111,17 @@ private fun jsWebViewRuntimeBody(): String =
 
         async function finishCall(id, read, handles, afterCall, dispatched) {
             await undefined;
+            // Match the wakeup delay on registration. A chained continuation may
+            // retract an earlier turn before the script's reply reaches native.
+            if (typeof read !== "function") await undefined;
             if (disposed) return;
             try {
-                postResult(id, encode(read(), handles), handles, afterCall, dispatched);
+                if (typeof read === "function") {
+                    postResult(id, encode(read(), handles), handles, afterCall, dispatched);
+                } else {
+                    // A direct Promise continuation may have cancelled the reported turn.
+                    postResult(id, read, handles, afterCall, dispatched, !!(probeWork && probeWork()));
+                }
                 commitHandles(handles);
             } catch (error) {
                 rollbackHandles(handles);
@@ -1105,6 +1131,7 @@ private fun jsWebViewRuntimeBody(): String =
 
         const bridge = {
             sessionId,
+            get lastReply() { return lastReply; },
             // Only notifications covered by a state snapshot may arrive after an idle reply.
             asNotification(callback, mode) {
                 if (mode === "cancellable") return callback.bind(cancellableNotificationReceiver);
@@ -1117,6 +1144,9 @@ private fun jsWebViewRuntimeBody(): String =
                 const token = {};
                 deferredResults.set(token, read);
                 return token;
+            },
+            setWorkProbe(probe) {
+                probeWork = probe;
             },
             addDisposeCallback (callback) {
                 if (disposed) {
@@ -1162,10 +1192,12 @@ private fun jsWebViewRuntimeBody(): String =
                             return;
                         }
                         if (message[0] === ${JsWebViewProtocolCode.COMMAND_CREATE_PROMISE.toJson()}) {
-                            post(promiseReply(requestId, handles));
+                            const reply = promiseReply(requestId, handles);
+                            lastReply = requestId;
+                            post(reply);
                         } else {
                             const result = runCommand(message, handles);
-                            if (typeof result === "function") {
+                            if (typeof result === "function" || (!dispatched && probeWork && probeWork())) {
                                 finishCall(requestId, result, handles, afterCall, dispatched);
                                 return;
                             }
@@ -1180,6 +1212,7 @@ private fun jsWebViewRuntimeBody(): String =
                         }
                         const errorHandles = [];
                         try {
+                            lastReply = requestId;
                             post('[${JsWebViewProtocolCode.CALLBACK_ERROR.toJson()},' + requestId + ',' + encode(error, errorHandles) + ']');
                             commitHandles(errorHandles);
                         } catch (postError) {
@@ -1207,6 +1240,7 @@ private fun jsWebViewRuntimeBody(): String =
                     return;
                 }
                 pendingJsCallbacks.delete(jsCallbackId);
+                if (!callback.notification) lastReply = -jsCallbackId;
                 try {
                     switch (message[0]) {
                         case ${JsWebViewProtocolCode.COMMAND_COMPLETE_NATIVE_CALLBACK.toJson()}:

@@ -88,6 +88,257 @@ class JsEventLoopIdleCheckTest {
         }
 
     @Test
+    fun cancellingBeforeTheWakeupArrivesDoesNotBlockTheDispatcher() =
+        runTest {
+            for (clear in listOf("clearImmediate(id)", "Promise.resolve().then(() => {}).then(() => clearImmediate(id))")) {
+                withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                    context.evaluateScript("globalThis.id = setImmediate(() => {})").close()
+                    val release = view.holdMessage { it.contains("\"drained\"") }
+                    context.evaluateScript(clear).close()
+                    testScheduler.runCurrent()
+                    view.resetTraffic()
+                    loop.run()
+                    release()
+                    assertEquals(0, view.blockingFunctionCalls, clear)
+                    assertEquals(1, view.functionCalls, clear)
+                }
+            }
+        }
+
+    @Test
+    fun lateWakeupFromAPageOrPromiseCannotRestoreACancelledTurn() =
+        runTest {
+            for (fromPage in listOf(true, false)) {
+                withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                    val schedule = "globalThis.id = setImmediate(() => {})"
+                    if (fromPage) {
+                        view.evaluateJavaScript(schedule)
+                    } else {
+                        context.evaluateScript("Promise.resolve().then(() => $schedule)").close()
+                    }
+                    val release = view.holdMessage { it.contains("\"drained\"") }
+                    context.evaluateScript("clearImmediate(id)").close()
+                    testScheduler.runCurrent()
+                    view.resetTraffic()
+                    loop.run()
+                    release()
+                    assertEquals(0, view.blockingFunctionCalls)
+                    assertEquals(1, view.functionCalls)
+                }
+            }
+        }
+
+    @Test
+    fun earlierDrainDoesNotConfirmALaterCancelledWakeup() =
+        runTest {
+            for (fromPage in listOf(false, true)) {
+                withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                    fun submit(script: String) {
+                        if (fromPage) view.evaluateJavaScript(script) else context.evaluateScript(script).close()
+                    }
+                    submit("globalThis.id = setImmediate(() => {})")
+                    submit("clearImmediate(id)")
+                    submit("globalThis.id = setImmediate(() => {})")
+                    val release = view.holdMessage { it.contains("\"drained\"") }
+                    context.evaluateScript("clearImmediate(id)").close()
+                    testScheduler.runCurrent()
+                    view.resetTraffic()
+                    loop.run()
+                    release()
+                    assertEquals(0, view.blockingFunctionCalls)
+                    assertEquals(1, view.functionCalls)
+                }
+            }
+        }
+
+    @Test
+    fun postedClearAfterALongPromiseChainPrecedesTheNextTurn() = checkPostedClear(localTurnFirst = false)
+
+    @Test
+    fun postedClearIsDeliveredEvenWhenALocalContextRunsFirst() = checkPostedClear(localTurnFirst = true)
+
+    private fun checkPostedClear(localTurnFirst: Boolean) =
+        runTest {
+            withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                val local = if (localTurnFirst) JsEngineContext() else null
+                local.use {
+                    if (local != null) {
+                        loop.attachTo(local)
+                        local.evaluateScript("setImmediate(() => {})").close()
+                    }
+                    context.evaluateScript("globalThis.id = setImmediate(() => {})").close()
+                    testScheduler.runCurrent()
+                    context
+                        .evaluateScript(
+                            """
+                            let chain = Promise.resolve();
+                            for (let i = 0; i < 100; i++) chain = chain.then(() => {});
+                            chain.then(() => clearImmediate(id));
+                            """.trimIndent(),
+                        ).close()
+                    view.resetTraffic()
+                    loop.run()
+                    assertEquals(0, view.blockingFunctionCalls)
+                    assertEquals(1, view.functionCalls)
+                }
+            }
+        }
+
+    @Test
+    fun pageWorkAfterANativeReplyOrACancelledWakeupNeedsNoPreliminaryCheck() =
+        runTest {
+            val scripts =
+                listOf(
+                    "native()",
+                    "clearImmediate(setImmediate(() => {}))",
+                    "const id = setImmediate(() => {}); Promise.resolve().then(() => clearImmediate(id))",
+                )
+            for (script in scripts) {
+                withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                    context.globalThis["native"] = JsFunction(context) { JsUndefined() }
+                    context.evaluateScript(script).close()
+                    testScheduler.runCurrent()
+                    view.evaluateJavaScript("setImmediate(() => {})")
+                    testScheduler.runCurrent()
+                    view.resetTraffic()
+                    loop.run()
+                    assertEquals(1, view.blockingFunctionCalls, script)
+                    assertEquals(2, view.functionCalls, script)
+                }
+            }
+        }
+
+    @Test
+    fun pageCancellationReachesTheDispatcherBeforeItsTurn() =
+        runTest {
+            withTimerWebView(JsEventLoopPolicies()) { _, loop, view ->
+                view.evaluateJavaScript("globalThis.id = setImmediate(() => {})")
+                testScheduler.runCurrent()
+                view.evaluateJavaScript("clearImmediate(id)")
+                view.resetTraffic()
+                loop.run()
+                assertEquals(0, view.blockingFunctionCalls)
+                assertEquals(1, view.functionCalls)
+            }
+        }
+
+    @Test
+    fun dispatchedClearCanOvertakeAnInFlightWakeup() =
+        runTest {
+            for (withResult in listOf(false, true)) {
+                withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                    val clear = context.evaluateScript("() => clearImmediate(id)") as JsFunction
+                    view.evaluateJavaScript("globalThis.id = setImmediate(() => {})")
+                    val release = view.holdMessage { it.contains("\"drained\"") }
+                    clear.use {
+                        if (withResult) context.invokeAfterPendingTasks(it) {} else context.invokeAfterPendingTasks(it)
+                    }
+                    testScheduler.runCurrent()
+                    view.resetTraffic()
+                    loop.run()
+                    release()
+                    assertEquals(0, view.blockingFunctionCalls)
+                    assertEquals(1, view.functionCalls)
+                }
+            }
+        }
+
+    @Test
+    fun pageWorkAfterPromiseCreationNeedsNoPreliminaryCheck() =
+        runTest {
+            withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                context.createPromise { _, _ -> }.close()
+                testScheduler.runCurrent()
+                view.evaluateJavaScript("setImmediate(() => {})")
+                testScheduler.runCurrent()
+                view.resetTraffic()
+                loop.run()
+                assertEquals(1, view.blockingFunctionCalls)
+                assertEquals(2, view.functionCalls)
+            }
+        }
+
+    @Test
+    fun aPageWithoutAWorkProbeCanCancelAnInFlightWakeup() =
+        runTest {
+            withTimerWebView(null) { context, loop, view ->
+                context.evaluateScript("delete $JS_RUNTIME_BRIDGE.setWorkProbe").close()
+                loop.attachTo(context)
+                view.evaluateJavaScript("globalThis.id = setImmediate(() => {})")
+                val release = view.holdMessage { it.contains("\"drained\"") }
+                context.evaluateScript("clearImmediate(id)").close()
+                testScheduler.runCurrent()
+                view.resetTraffic()
+                loop.run()
+                release()
+                assertEquals(0, view.blockingFunctionCalls)
+                assertEquals(1, view.functionCalls)
+            }
+        }
+
+    @Test
+    fun aThrowingScriptCanRetractAnInFlightWakeup() =
+        runTest {
+            withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                context.evaluateScript("Promise.resolve().then(() => { globalThis.id = setImmediate(() => {}); }); 42").close()
+                val release = view.holdMessage { it.contains("\"drained\"") }
+                assertFailsWith<JsException> { context.evaluateScript("clearImmediate(id); throw 1") }
+                testScheduler.runCurrent()
+                view.resetTraffic()
+                loop.run()
+                release()
+                assertEquals(0, view.blockingFunctionCalls)
+                assertEquals(1, view.functionCalls)
+            }
+        }
+
+    @Test
+    fun aReentrantNativeReplySupersedesThePendingScriptResult() = checkReentrantClear(fromNativeReply = true)
+
+    @Test
+    fun aReentrantScriptCanCancelBeforeTheOuterScriptReturns() = checkReentrantClear(fromNativeReply = false)
+
+    private fun checkReentrantClear(fromNativeReply: Boolean) =
+        runTest {
+            withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                context.globalThis["nativeCall"] = JsFunction(context) { JsUndefined() }
+                val release = view.holdMessage { it.contains("\"drained\"") }
+                val forward = view.onMessage
+                view.onMessage = { message ->
+                    if (message.startsWith("""["q",""")) {
+                        view.onMessage = forward
+                        if (fromNativeReply) testScheduler.runCurrent() else context.evaluateScript("clearImmediate(id)").close()
+                    }
+                    forward(message)
+                }
+                val cancel = if (fromNativeReply) "nativeCall().then(() => clearImmediate(id))" else ""
+                context.evaluateScript("globalThis.id = setImmediate(() => {}); $cancel; 42").close()
+                testScheduler.runCurrent()
+                view.resetTraffic()
+                loop.run()
+                release()
+                assertEquals(0, view.blockingFunctionCalls)
+                assertEquals(1, view.functionCalls)
+            }
+        }
+
+    @Test
+    fun earlierNativeReplyDoesNotInvalidateANewImmediate() =
+        runTest {
+            withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                context.globalThis["native"] = JsFunction(context) { JsUndefined() }
+                context.evaluateScript("native()").close()
+                testScheduler.runCurrent()
+                context.evaluateScript("setImmediate(() => {})").close()
+                testScheduler.runCurrent()
+                view.resetTraffic()
+                loop.run()
+                assertEquals(1, view.blockingFunctionCalls)
+                assertEquals(2, view.functionCalls)
+            }
+        }
+
+    @Test
     fun invalidatedQueueChecksShareOneDeadlineAndCanBeRetried() =
         runTest {
             withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
@@ -159,6 +410,26 @@ class JsEventLoopIdleCheckTest {
                 context.evaluateScript("globalThis.calls = 0; setTimeout(() => calls++, 1)").close()
                 loop.runAndComplete()
                 assertEquals(1, context.evaluateScript("calls").use { it.int })
+            }
+        }
+
+    @Test
+    fun anotherScriptConfirmsOrCancelsAReportedTurnInItsReply() =
+        runTest {
+            for (cancel in listOf(false, true)) {
+                withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                    context.evaluateScript("globalThis.called = false; globalThis.id = setImmediate(() => called = true)").close()
+                    testScheduler.runCurrent()
+                    val release = if (cancel) view.holdMessage { it.contains("\"drained\"") } else null
+                    val script = if (cancel) "Promise.resolve().then(() => clearImmediate(id)); 42" else "42"
+                    assertEquals(42, context.evaluateScript(script).use { it.int })
+                    view.resetTraffic()
+                    loop.run()
+                    release?.invoke()
+                    assertEquals(if (cancel) 0 else 1, view.blockingFunctionCalls)
+                    assertEquals(if (cancel) 1 else 2, view.functionCalls)
+                    assertEquals(!cancel, context.evaluateScript("called").use { it.boolean })
+                }
             }
         }
 

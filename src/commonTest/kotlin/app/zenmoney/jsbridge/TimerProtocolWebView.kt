@@ -218,7 +218,7 @@ internal class TimerProtocolWebView(
     private companion object {
         val CALLBACK_REPLY = Regex("""\.dispatch\(\["[+-]",""")
         val CALL = Regex("""\.dispatch\(\["c",\d+,.*](?:,(\d+))?\);$""")
-        val RESULT = Regex("""^\["r",(\d+),(.+)]$""")
+        val RESULT = Regex("""^\["[rq]",(\d+),(.+)]$""")
         val EVENT = Regex(""",\["(schedule|cancel|queued|drained|observe)"(?:,|\])""")
         val CALLBACK_ID = Regex("""^\["[fFa]",\d+,(\d+),""")
         val TICK_EXTRACTION = Regex("""dispatch\(\["g",\d+,"tick"\]""")

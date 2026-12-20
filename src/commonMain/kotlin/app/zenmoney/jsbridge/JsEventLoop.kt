@@ -213,8 +213,7 @@ class JsEventLoop(
 
             override fun onCallbacksQueued(binding: JsEventLoopBinding) {
                 // A fresh wakeup supersedes a pending check of an older turn.
-                if (binding.isQueued && binding.recheckBeforeTick) {
-                    binding.recheckBeforeTick = false
+                if (binding.isQueued && !binding.recheckBeforeTick) {
                     signalWorkAvailable()
                 } else {
                     requestTurn(binding)
@@ -233,7 +232,6 @@ class JsEventLoop(
                 binding: JsEventLoopBinding,
                 hasQueuedCallbacks: Boolean?,
             ) {
-                if (hasQueuedCallbacks != null) binding.recheckBeforeTick = false
                 if (hasQueuedCallbacks == true) {
                     if (binding.isQueued) signalWorkAvailable() else requestTurn(binding)
                 } else {
@@ -247,23 +245,24 @@ class JsEventLoop(
     // notification reaches us. Acknowledging a notification cannot cancel the work.
     internal fun onNativeReply(
         context: JsContext,
-        notification: Boolean,
+        replyId: Int?,
     ) {
-        if (notification && !isCheckingForIdle) return
+        if (replyId == null && !isCheckingForIdle) return
         val binding = bindings.firstOrNull { it.context === context } ?: return
-        if (!notification) binding.recheckBeforeTick = true
+        if (replyId != null) binding.invalidateQueue(replyId)
         if (isCheckingForIdle) requestIdleCheck(binding)
     }
 
+    // Without confirmation a later script may have cleared an in-flight wakeup.
     internal fun onScriptSubmitted(
         context: JsContext,
         function: JsFunction? = null,
+        confirmed: Boolean = false,
+        replyId: Int = 0,
     ) {
-        if (!isCheckingForIdle && readyBindings.isEmpty()) return
         val binding = bindings.firstOrNull { it.context === context } ?: return
         if (function != null && binding.isIdleCheckFunction(function)) return
-        // A later script may have cleared an already reported immediate.
-        if (binding.isQueued) binding.recheckBeforeTick = true
+        if (confirmed) binding.confirmQueue() else binding.invalidateQueue(replyId)
         if (isCheckingForIdle) requestIdleCheck(binding)
     }
 
@@ -349,9 +348,10 @@ class JsEventLoop(
     }
 
     private fun removeFromReadyQueue(binding: JsEventLoopBinding) {
+        // A delayed drain can precede another wakeup cancelled by the same script.
+        // It removes this turn without confirming any later ones.
         if (!binding.isQueued) return
         binding.isQueued = false
-        binding.recheckBeforeTick = false
         readyBindings.remove(binding)
     }
 
@@ -382,7 +382,9 @@ class JsEventLoop(
     private fun tickReadyBindings() {
         repeat(MAX_TICKS_PER_BATCH) {
             if (!job.isActive || readyBindings.isEmpty()) return
-            if (readyBindings.first().recheckBeforeTick) return
+            // Only the first turn has had a chance to process posted cancellations.
+            val next = readyBindings.first()
+            if (next.recheckBeforeTick || (it > 0 && next.context.hasAsyncNativeCallbacks)) return
             val binding = readyBindings.removeFirst()
             binding.isQueued = false
             try {
@@ -456,11 +458,11 @@ class JsEventLoop(
         while (job.isActive) {
             wakeups.tryReceive()
             // Give an already posted cancellation a chance to retract the turn.
-            if (readyBindings.firstOrNull()?.recheckBeforeTick == true) yield()
+            if (readyBindings.firstOrNull()?.context?.hasAsyncNativeCallbacks == true) yield()
             if (!job.isActive) return
             if (readyBindings.firstOrNull()?.recheckBeforeTick == false) {
                 runReadyBatch()
-                if (readyBindings.isNotEmpty()) yield()
+                if (readyBindings.firstOrNull()?.context?.hasAsyncNativeCallbacks == false) yield()
                 continue
             }
             val child = job.children.firstOrNull()

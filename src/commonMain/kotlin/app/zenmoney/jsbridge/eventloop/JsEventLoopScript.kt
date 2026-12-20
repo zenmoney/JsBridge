@@ -154,7 +154,8 @@ internal fun eventLoopScript(
             if (!areTimerEventsEnabled) return;
             queueWakeup = "reported";
             try {
-                const result = notify("queued", ++stateRevision);
+                const result = runtime && runtime.lastReply
+                    ? notify("queued", ++stateRevision, runtime.lastReply) : notify("queued", ++stateRevision);
                 if (result && typeof result.then === "function") result.then(onWakeupReply, ignoreNotificationError);
                 else onWakeupReply(result);
             } catch (_) { queueWakeup = null; }
@@ -365,6 +366,7 @@ internal fun eventLoopScript(
                 // Update the snapshot without sending an idle notification back to native.
                 changeObservedCallbackCount(-observedCallbackCount);
                 listener = null;
+                if (runtime && typeof runtime.setWorkProbe === 'function') runtime.setWorkProbe(null);
                 if (unregister) {
                     try { unregister(); } catch (_) {}
                     unregister = null;
@@ -465,6 +467,10 @@ internal fun eventLoopScript(
                 const bridge = runtime || $JS_RUNTIME_BRIDGE;
                 if (bridge && typeof bridge.addDisposeCallback === 'function') {
                     unregister = bridge.addDisposeCallback(disposeBinding);
+                    if (hasTick && runtime && typeof runtime.setWorkProbe === 'function') {
+                        // The reply can precede both the notification and its delivery to Kotlin.
+                        runtime.setWorkProbe(() => queueWakeup !== null && hasQueuedCallbacks());
+                    }
                 }
             }
         } catch (error) {

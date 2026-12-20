@@ -19,6 +19,7 @@ import app.zenmoney.jsbridge.webview.JsWebViewPromiseReply
 import app.zenmoney.jsbridge.webview.JsWebViewProtocolHandleType
 import app.zenmoney.jsbridge.webview.JsWebViewProtocolValue
 import app.zenmoney.jsbridge.webview.JsWebViewProtocolValueType
+import app.zenmoney.jsbridge.webview.JsWebViewReadyResult
 import app.zenmoney.jsbridge.webview.JsWebViewReply
 import app.zenmoney.jsbridge.webview.JsWebViewRequestDiagnostics
 import app.zenmoney.jsbridge.webview.JsWebViewRetainedResult
@@ -92,6 +93,9 @@ class JsWebViewContext internal constructor(
     // Only the owning thread changes the depth. The renderer callback may observe it from Main.
     @Volatile
     private var blockingCallDepth = 0
+
+    // Reentrant execution invalidates a queue confirmation in the outer script's reply.
+    private var blockingRequestId = 0
     private var requestId = 1
     private val pendingRequestsLock = Lock()
 
@@ -176,7 +180,8 @@ class JsWebViewContext internal constructor(
                             }
                             // An ordinary reply can resume user JS and clear a queued callback.
                             // A notification acknowledgement must not invalidate its own wakeup.
-                            core.eventLoop?.onNativeReply(this@JsWebViewContext, notification)
+                            if (!notification) blockingRequestId = 0
+                            core.eventLoop?.onNativeReply(this@JsWebViewContext, if (notification) null else -jsCallbackId)
                         } finally {
                             if (call > 0) onNativeCallCompleted(call)
                         }
@@ -432,6 +437,10 @@ class JsWebViewContext internal constructor(
                             when (val reply = result.getOrThrow()) {
                                 is JsWebViewProtocolValue -> {
                                     createWebViewValue(reply)
+                                }
+
+                                is JsWebViewReadyResult -> {
+                                    createWebViewValue(reply.value)
                                 }
 
                                 is JsWebViewRetainedResult -> {
@@ -829,8 +838,16 @@ class JsWebViewContext internal constructor(
         withNativeCall {
             pauseMonitor?.enter()
             blockingCallDepth++
+            var confirmed = false
             try {
-                val reply = awaitWebViewReply(message, operation, scriptChars)
+                val result = awaitWebViewReply(message, operation, scriptChars)
+                val reply =
+                    if (result is JsWebViewReadyResult) {
+                        confirmed = true
+                        result.value
+                    } else {
+                        result
+                    }
                 if (reply !is R) {
                     releaseReplyHandles(reply)
                     error("Unexpected WebView reply for $operation")
@@ -841,7 +858,9 @@ class JsWebViewContext internal constructor(
             } finally {
                 blockingCallDepth--
                 pauseMonitor?.leave()
-                if (blockingCallDepth == 0) eventLoop?.onScriptSubmitted(this)
+                if (blockingCallDepth == 0) {
+                    eventLoop?.onScriptSubmitted(this, confirmed = confirmed && blockingRequestId != 0, replyId = blockingRequestId)
+                }
             }
         }
 
@@ -862,6 +881,10 @@ class JsWebViewContext internal constructor(
         when (reply) {
             is JsWebViewRetainedResult -> {
                 acceptRetainedResult(reply).close()
+            }
+
+            is JsWebViewReadyResult -> {
+                release(reply.value)
             }
 
             is JsWebViewProtocolValue -> {
@@ -963,6 +986,7 @@ class JsWebViewContext internal constructor(
             return -1
         }
         try {
+            blockingRequestId = if (blockingCallDepth == 1) id else 0
             evaluateWebViewMessage(message, id, request, scriptChars)
         } catch (e: Throwable) {
             completeRequest(id, Result.failure(e))

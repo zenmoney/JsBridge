@@ -96,7 +96,23 @@ internal class JsEventLoopBinding(
 
     // The host manages queue membership.
     var isQueued = false
+
+    // A script can cancel a wakeup even before it reaches the dispatcher. A wakeup
+    // posted after that script carries its reply ID. Zero means no comparable reply.
+    private var recheckAfter = 0
     var recheckBeforeTick = false
+        private set
+
+    fun invalidateQueue(replyId: Int) {
+        recheckBeforeTick = true
+        recheckAfter = replyId
+    }
+
+    fun confirmQueue() {
+        recheckBeforeTick = false
+        recheckAfter = 0
+    }
+
     var hasObservedCallbacks = false
         private set
 
@@ -182,7 +198,10 @@ internal class JsEventLoopBinding(
         return long
     }
 
-    private fun applyState(state: Long): Boolean {
+    private fun applyState(
+        state: Long,
+        idleSnapshot: Boolean = false,
+    ): Boolean {
         val signedRevision = state shr 3
         val revision = abs(signedRevision)
         updateObservedCallbacks(revision, signedRevision > 0)
@@ -190,6 +209,9 @@ internal class JsEventLoopBinding(
         // before a local call returns. Keep the newer queue membership in either case.
         if (revision < queueRevision) return isQueued
         queueRevision = revision
+        // A successful tick already includes the snapshot for its own reply.
+        // A reentrant submission can invalidate it before the call returns.
+        if (idleSnapshot || recheckAfter != 0) confirmQueue()
         return state and 1L != 0L
     }
 
@@ -226,7 +248,7 @@ internal class JsEventLoopBinding(
                     if (!host.isIdleRoundActive || !isCheckingForIdle) return@invokeAfterPendingTasks
                     val queued =
                         result.mapCatching {
-                            if (readStateFunction == null) null else applyState(checkNotNull(it).decodeState())
+                            if (readStateFunction == null) null else applyState(checkNotNull(it).decodeState(), idleSnapshot = true)
                         }
                     idleCheckFailure = queued.exceptionOrNull()
                     idleCheck = IdleCheck.NONE
@@ -337,6 +359,9 @@ internal class JsEventLoopBinding(
                             if (revision > queueRevision) {
                                 queueRevision = revision
                                 if (event == "queued") {
+                                    if (recheckAfter != 0 && it.getOrNull(2)?.int == recheckAfter) {
+                                        confirmQueue()
+                                    }
                                     host.onCallbacksQueued(this@JsEventLoopBinding)
                                 } else {
                                     host.onQueueDrained(this@JsEventLoopBinding)
