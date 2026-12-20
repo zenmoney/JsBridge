@@ -24,6 +24,7 @@ import platform.Foundation.NSThread
 import platform.WebKit.WKErrorDomain
 import platform.WebKit.WKErrorJavaScriptResultTypeIsUnsupported
 import platform.WebKit.WKInactiveSchedulingPolicy
+import platform.WebKit.WKNavigation
 import platform.WebKit.WKNavigationDelegateProtocol
 import platform.WebKit.WKScriptMessage
 import platform.WebKit.WKScriptMessageHandlerProtocol
@@ -70,7 +71,7 @@ internal actual val jsWebViewPauseMonitor: JsWebViewPauseMonitor? =
 @OptIn(ExperimentalNativeApi::class, ExperimentalForeignApi::class)
 internal actual fun createJsWebView(creation: JsWebViewCreation): JsWebView {
     // WKWebView holds its delegate weakly. The release callback keeps it alive until cleanup.
-    val delegate = RendererTerminationDelegate()
+    val delegate = OwnedWebViewDelegate(creation.onDocumentDetached)
     return creation.attachOnWebViewThread(
         acquireWebView = {
             val config = WKWebViewConfiguration().apply { userContentController = WKUserContentController() }
@@ -92,10 +93,18 @@ internal actual fun createJsWebView(creation: JsWebViewCreation): JsWebView {
     )
 }
 
-private class RendererTerminationDelegate :
-    NSObject(),
+private class OwnedWebViewDelegate(
+    private val onDocumentDetached: () -> Unit,
+) : NSObject(),
     WKNavigationDelegateProtocol {
     val rendererTermination = JsWebViewRendererTerminationSignal()
+
+    override fun webView(
+        webView: WKWebView,
+        didCommitNavigation: WKNavigation?,
+    ) {
+        onDocumentDetached()
+    }
 
     override fun webViewWebContentProcessDidTerminate(webView: WKWebView) {
         rendererTermination.notifyTerminated(IllegalStateException("WKWebView content process terminated"))

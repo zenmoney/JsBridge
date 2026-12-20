@@ -351,6 +351,62 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
         }
 
     @Test
+    fun navigationInOwnedWebViewReleasesPendingPromiseAndObservedInterval() =
+        runBrowserTimerTest {
+            val loop = JsEventLoop(coroutineContext)
+            try {
+                val observe = JsEventLoopPolicy(OBSERVE, SKIP)
+                loop.attachTo(context, JsEventLoopPolicies(observe, observe, observe))
+                context.evaluateScript("setInterval(() => {}, 60000)").close()
+                context.evaluateScript("new Promise(() => {})").use { promise ->
+                    val waiting =
+                        async(start = CoroutineStart.UNDISPATCHED) {
+                            runCatching { promise.awaitEscaped().close() }.exceptionOrNull()
+                        }
+                    val running = async(start = CoroutineStart.UNDISPATCHED) { loop.run() }
+                    assertFalse(running.isCompleted)
+                    context.evaluateScript("setTimeout(() => location.replace('about:blank'), 0)").close()
+                    // While the promise is pending, the loop cannot discover navigation via an idle check.
+                    val failure = assertIs<JsWebViewContextDetachedException>(waiting.awaitBrowserResult())
+                    assertEquals(context.id, failure.contextId)
+                    running.awaitBrowserResult()
+                    assertTrue(context.isClosed)
+                }
+            } finally {
+                context.closeAsync().join()
+                loop.cancel()
+                loop.run()
+            }
+        }
+
+    @Test
+    fun iframeNavigationKeepsTheOwnedWebViewSession() =
+        runBrowserTimerTest {
+            val loop = JsEventLoop(coroutineContext)
+            try {
+                val observe = JsEventLoopPolicy(OBSERVE, SKIP)
+                loop.attachTo(context, JsEventLoopPolicies(observe, observe, observe))
+                val script =
+                    """
+                    new Promise(resolve => {
+                        const frame = document.createElement('iframe');
+                        frame.srcdoc = '<body>child</body>';
+                        frame.onload = () => resolve(frame.isConnected);
+                        document.body.appendChild(frame);
+                    })
+                    """.trimIndent()
+                context.evaluateScript(script).use { promise ->
+                    val result = async(start = CoroutineStart.UNDISPATCHED) { promise.awaitEscaped().use { it.boolean } }
+                    assertTrue(result.awaitBrowserResult())
+                }
+                assertFalse(context.isClosed)
+            } finally {
+                loop.cancel()
+                loop.run()
+            }
+        }
+
+    @Test
     fun runSynchronizesObservedTimerRegistrationsQueuedByBrowserMicrotasks() =
         runBrowserTimerTest {
             val eventLoop = JsEventLoop(coroutineContext)

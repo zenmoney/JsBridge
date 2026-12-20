@@ -93,6 +93,12 @@ are not awaited. Observed intervals keep `run()` pending until cleared through a
 wrapped clear function. Queued event-loop callbacks continue to run while the loop
 awaits native Promises.
 
+When `JsWebViewContext()` owns the WebView, native navigation callbacks
+report a replacement document and release pending Promise waiters and observed
+intervals. When supplying your own WebView, close the old document's context
+with `closeAsync()` and await cleanup before reusing the WebView. Forward
+renderer termination through the binding's separate signal.
+
 This is resilience within the page's JavaScript realm, not isolation from arbitrary
 page changes. Removing the bridge's symbol property, modifying JavaScript built-ins,
 or hiding the native channel before initialization can still prevent execution.

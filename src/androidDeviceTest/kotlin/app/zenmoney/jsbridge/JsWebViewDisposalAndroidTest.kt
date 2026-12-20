@@ -12,7 +12,6 @@ import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_BRIDGE
 import app.zenmoney.jsbridge.webview.JsWebViewCreation
 import app.zenmoney.jsbridge.webview.attachOwnedWebView
 import app.zenmoney.jsbridge.webview.createJsWebViewRuntimeScript
-import app.zenmoney.jsbridge.webview.destroyOwnedWebView
 import kotlinx.coroutines.Job
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -130,7 +129,7 @@ class JsWebViewDisposalAndroidTest {
                         super.destroy()
                     }
                 }
-            JsWebViewCreation(1).attachOnWebViewThread({ JsWebViewBinding(view) }, ::destroyOwnedWebView, ::attachOwnedWebView).use {
+            JsWebViewCreation(1).attachOwnedWebView { view }.use {
                 assertTrue(handled)
                 assertIs<IllegalStateException>(it.rendererTermination.terminationCause)
             }

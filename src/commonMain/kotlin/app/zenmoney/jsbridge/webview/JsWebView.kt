@@ -177,6 +177,7 @@ internal abstract class AbstractJsWebView<T : Any>(
 @OptIn(ExperimentalAtomicApi::class)
 internal class JsWebViewCreation(
     val contextId: Int,
+    val onDocumentDetached: () -> Unit = {},
 ) {
     private val claimed = AtomicBoolean(false)
     private val adapter = CompletableDeferred<JsWebView?>()

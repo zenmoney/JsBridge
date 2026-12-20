@@ -2,7 +2,6 @@ package app.zenmoney.jsbridge.webview
 
 import android.annotation.TargetApi
 import android.content.Context
-import android.os.Build
 import android.os.Looper
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
@@ -28,30 +27,25 @@ internal fun setDefaultWebViewContext(context: Context) {
 }
 
 internal actual fun createJsWebView(creation: JsWebViewCreation): JsWebView =
-    creation.attachOnWebViewThread(
-        acquireWebView = {
-            val context =
-                checkNotNull(defaultAndroidContext) {
-                    "Call JsWebViewContext.setDefaultAndroidContext(context) before using JsWebViewContext() on Android"
-                }
-            JsWebViewBinding(WebView(context))
+    creation.attachOwnedWebView {
+        val context =
+            checkNotNull(defaultAndroidContext) {
+                "Call JsWebViewContext.setDefaultAndroidContext(context) before using JsWebViewContext() on Android"
+            }
+        WebView(context)
+    }
+
+internal fun JsWebViewCreation.attachOwnedWebView(createWebView: () -> WebView): JsWebView =
+    attachOnWebViewThread(
+        acquireWebView = { JsWebViewBinding(createWebView()) },
+        releaseWebView = { binding ->
+            if (!binding.rendererTermination.isTerminated) binding.webView.destroy()
         },
-        releaseWebView = ::destroyOwnedWebView,
-        createAdapter = ::attachOwnedWebView,
+        createAdapter = { binding, id, release ->
+            binding.installWebViewClient(onDocumentDetached)
+            AndroidJsWebView(binding, id, release)
+        },
     )
-
-internal fun attachOwnedWebView(
-    binding: JsWebViewBinding<WebView>,
-    contextId: Int,
-    releaseWebView: (JsWebViewBinding<WebView>) -> Unit,
-): JsWebView {
-    if (Build.VERSION.SDK_INT >= 26) binding.installRendererClient()
-    return AndroidJsWebView(binding, contextId, releaseWebView)
-}
-
-internal fun destroyOwnedWebView(binding: JsWebViewBinding<WebView>) {
-    if (!binding.rendererTermination.isTerminated) binding.webView.destroy()
-}
 
 internal actual fun runOnWebViewThreadBlocking(block: () -> JsWebView): JsWebView {
     if (Looper.myLooper() == Looper.getMainLooper()) return block()
@@ -128,10 +122,17 @@ internal class AndroidJsWebView(
     }
 }
 
-@TargetApi(26)
-private fun JsWebViewBinding<WebView>.installRendererClient() {
+private fun JsWebViewBinding<WebView>.installWebViewClient(onDocumentDetached: () -> Unit) {
     webView.webViewClient =
         object : WebViewClient() {
+            override fun onPageCommitVisible(
+                view: WebView,
+                url: String?,
+            ) {
+                onDocumentDetached()
+            }
+
+            @TargetApi(26)
             override fun onRenderProcessGone(
                 view: WebView,
                 detail: RenderProcessGoneDetail,

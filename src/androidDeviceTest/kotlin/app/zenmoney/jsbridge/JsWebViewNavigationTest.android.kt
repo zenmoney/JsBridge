@@ -5,9 +5,13 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import app.zenmoney.jsbridge.JsEventLoopPolicy.ExistingApiAction.OBSERVE
+import app.zenmoney.jsbridge.JsEventLoopPolicy.MissingApiAction.SKIP
 import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_ANDROID_INTERFACE
 import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_BRIDGE
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
@@ -17,6 +21,46 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class JsWebViewNavigationTest {
+    @Test
+    fun externalOwnerClosesThePreviousDocumentAndKeepsPluginTimersWorking() =
+        runBlocking {
+            val webView = createWebView()
+            val eventLoop = JsEventLoop(coroutineContext)
+            val document = JsWebViewContext(acquireWebView = { JsWebViewBinding(webView) }, releaseWebView = {})
+            try {
+                JsEngineContext().use { plugin ->
+                    val observe = JsEventLoopPolicy(OBSERVE, SKIP)
+                    eventLoop.attachTo(document, JsEventLoopPolicies(observe, observe, observe))
+                    eventLoop.attachTo(plugin)
+                    document.evaluateScript("new Promise(() => {})").use { promise ->
+                        val waiting =
+                            async(start = CoroutineStart.UNDISPATCHED) {
+                                assertFailsWith<JsContextClosedException> { promise.awaitEscaped() }
+                            }
+                        val running = async(start = CoroutineStart.UNDISPATCHED) { eventLoop.run() }
+                        assertFalse(running.isCompleted)
+                        loadPage(webView, 1)
+                        assertFalse(document.isClosed)
+                        document.closeAsync().join()
+                        withTimeout(5_000) {
+                            running.await()
+                            waiting.await()
+                        }
+                        assertTrue(document.isClosed)
+                        val timers = "globalThis.called = 0; for (let i = 1; i <= 5; i++) setTimeout(() => called++, i * 10)"
+                        plugin.evaluateScript(timers).close()
+                        withTimeout(5_000) { eventLoop.run() }
+                        assertEquals(5, plugin.evaluateScript("called").use { it.int })
+                    }
+                }
+            } finally {
+                document.closeAsync().join()
+                eventLoop.cancel()
+                eventLoop.run()
+                onMain { webView.destroy() }
+            }
+        }
+
     @Test
     fun missingBridgeAndNativeExecutionFailureRejectWithoutRpcTimeout() =
         runBlocking {

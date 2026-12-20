@@ -48,6 +48,7 @@ internal object TimerProtocol {
             }
             val context =
                 JsWebViewContext(createAdapter = { creation ->
+                    webView.onDocumentDetached = creation.onDocumentDetached
                     creation.create { webView }
                 })
             try {
@@ -140,6 +141,8 @@ internal class TimerProtocolWebView(
     var onNextRequest: (((Throwable) -> Unit) -> Unit)? = null
     var failedEvaluations = 0
         private set
+
+    lateinit var onDocumentDetached: () -> Unit
 
     fun detachOnNextRequest(contextId: Int) {
         onNextRequest = { onFailure -> onFailure(JsWebViewContextDetachedException(contextId)) }

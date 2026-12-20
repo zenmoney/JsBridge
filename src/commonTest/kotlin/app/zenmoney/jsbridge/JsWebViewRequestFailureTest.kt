@@ -20,6 +20,28 @@ import kotlin.time.TestTimeSource
 
 class JsWebViewRequestFailureTest {
     @Test
+    fun detachmentDuringAcquisitionSkipsRuntimeInstallation() {
+        var installed = false
+        val view = FailureReportingWebView { _, _ -> error("Submitted to the replacement document") }
+        view.install = { event, _ ->
+            installed = true
+            event(JsWebViewEvaluationEvent.NATIVE_EVALUATION_SUCCEEDED)
+        }
+        val context =
+            JsWebViewContext(createAdapter = { creation ->
+                creation.create {
+                    creation.onDocumentDetached()
+                    view
+                }
+            })
+        context.use {
+            assertFailsWith<JsWebViewContextDetachedException> { it.evaluateScript("42").close() }
+            assertFalse(installed)
+        }
+        assertTrue(view.closed)
+    }
+
+    @Test
     fun creatingAnObjectSubmitsOneCommandWithoutWrappingAScript() {
         val commands = mutableListOf<String>()
         val webView =

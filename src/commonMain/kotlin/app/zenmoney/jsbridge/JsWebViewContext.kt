@@ -1139,7 +1139,7 @@ class JsWebViewContext internal constructor(
             runtimeReady?.await()
             return existing
         }
-        val creation = JsWebViewCreation(id)
+        val creation = JsWebViewCreation(id) { onSessionFailure(JsWebViewContextDetachedException(id)) }
         val acquire =
             pendingRequestsLock.withLock {
                 core.checkOpen()
@@ -1161,6 +1161,8 @@ class JsWebViewContext internal constructor(
                     webView = created
                     creatingWebView = null
                 }
+                // A navigation can detach the document during acquisition, before runtimeReady exists.
+                sessionFailure?.let { throw it }
             }
             val observer = created.rendererTermination.invokeOnTermination(::onSessionFailure)
             invokeOnClose { observer.dispose() }
