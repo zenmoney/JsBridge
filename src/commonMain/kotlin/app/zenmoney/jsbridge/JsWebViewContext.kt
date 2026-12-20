@@ -174,6 +174,9 @@ class JsWebViewContext internal constructor(
                             } else {
                                 discardCallback(jsCallbackId, thiz, args, closedNotification = notification && loop?.isActive == false)
                             }
+                            // An ordinary reply can resume user JS and clear a queued callback.
+                            // A notification acknowledgement must not invalidate its own wakeup.
+                            core.eventLoop?.onNativeReply(this@JsWebViewContext, notification)
                         } finally {
                             if (call > 0) onNativeCallCompleted(call)
                         }
@@ -363,6 +366,7 @@ class JsWebViewContext internal constructor(
             evaluateWebViewMessage(call, id, onFailure = { error ->
                 handleDispatchFailure(id, error)
             })
+            if (function != null) eventLoop?.onScriptSubmitted(this, function)
         }
 
         // A nested Main loop can reenter us between script preparation and execution.
@@ -837,6 +841,7 @@ class JsWebViewContext internal constructor(
             } finally {
                 blockingCallDepth--
                 pauseMonitor?.leave()
+                if (blockingCallDepth == 0) eventLoop?.onScriptSubmitted(this)
             }
         }
 

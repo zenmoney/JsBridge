@@ -4,6 +4,7 @@ import app.zenmoney.jsbridge.JsEventLoopPolicy.ExistingApiAction.KEEP
 import app.zenmoney.jsbridge.JsEventLoopPolicy.ExistingApiAction.OBSERVE
 import app.zenmoney.jsbridge.JsEventLoopPolicy.MissingApiAction.SKIP
 import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_BRIDGE
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
@@ -16,6 +17,25 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class JsEventLoopObservedTimersTest {
+    @Test
+    fun synchronousObserverNeedsOnlyOneSnapshot() =
+        runTest {
+            withObservedBrowserTimers { context, loop ->
+                context.evalBrowser(
+                    """
+                    globalThis.reads = 0;
+                    const apply = Function.prototype.apply;
+                    Function.prototype.apply = function(receiver, args) {
+                        if (this.name === "readState") reads++;
+                        return Reflect.apply(apply, this, [receiver, args]);
+                    };
+                    """.trimIndent(),
+                )
+                loop.run()
+                assertTrue(context.browserInt("reads") <= 1)
+            }
+        }
+
     @Test
     fun failedAttachmentRestoresFunctionsAndKeepsTimersCreatedDuringAttachment() =
         runTest {
@@ -148,6 +168,28 @@ class JsEventLoopObservedTimersTest {
                 assertEquals(1, context.browserInt("conversions"))
                 assertTrue(context.browserBoolean("bigIntRejected"))
                 assertEquals(0, context.browserInt("__browser.pendingCount"))
+            }
+        }
+
+    @Test
+    fun timerSnapshotPreservesALaterWakeupFromALocalMicrotask() =
+        runTest {
+            JsEngineContext().use { context ->
+                val loop = JsEventLoop(coroutineContext)
+                try {
+                    context.evalBrowser("globalThis.process = { nextTick(callback) { Promise.resolve().then(callback); } }")
+                    loop.attachTo(context, JsEventLoopPolicies(nextTick = JsEventLoopPolicy(OBSERVE, SKIP)))
+                    val script = "new Promise(resolve => setTimeout(() => process.nextTick(() => setImmediate(resolve, 42)), 1))"
+                    context.evaluateScript(script).use { promise ->
+                        // The child cannot settle until the immediate runs. No idle check can rescue a lost wakeup.
+                        val result = async(start = CoroutineStart.UNDISPATCHED) { promise.awaitEscaped().use { it.int } }
+                        testScheduler.advanceTimeBy(2)
+                        withTimeout(1_000) { loop.runAndComplete() }
+                        assertEquals(42, result.await())
+                    }
+                } finally {
+                    loop.cancel()
+                }
             }
         }
 

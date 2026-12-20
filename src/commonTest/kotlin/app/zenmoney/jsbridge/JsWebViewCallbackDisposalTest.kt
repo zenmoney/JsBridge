@@ -8,6 +8,52 @@ import kotlin.test.assertEquals
 
 class JsWebViewCallbackDisposalTest {
     @Test
+    fun closingTheContextReleasesReplacementCallbacksInASurvivingWebView() =
+        runTest {
+            withEngineBackedWebView { backing, webView ->
+                val context = testJsWebViewContext { webView }
+                val loop = JsEventLoop(coroutineContext)
+                try {
+                    context.evaluateScript("0").close()
+                    backing.evaluateScript(jsCaptureTimerMaps).close()
+                    loop.attachTo(context)
+                    backing
+                        .evaluateScript(
+                            """
+                            globalThis.Map = __originalMap;
+                            globalThis.queues = [];
+                            const callback = () => {};
+                            setInterval(callback, 100);
+                            const push = Array.prototype.push;
+                            Array.prototype.push = function(item) {
+                                if (item && item.callback === callback) push.call(queues, this);
+                                return push.apply(this, arguments);
+                            };
+                            try {
+                                setImmediate(callback);
+                                process.nextTick(callback);
+                            } finally {
+                                Array.prototype.push = push;
+                            }
+                            """.trimIndent(),
+                        ).close()
+                    testScheduler.runCurrent()
+                    val counts = "[__timerMaps[0].size, ...queues.map(queue => queue.length)].join(',')"
+                    assertEquals("1,1,1", backing.evaluateScript(counts).use { it.string })
+
+                    // The interval registration has already been accepted. Rejecting pending
+                    // native calls alone cannot release it or either of the JavaScript queues.
+                    context.close()
+                    assertEquals("0,0,0", backing.evaluateScript(counts).use { it.string })
+                } finally {
+                    context.close()
+                    loop.cancel()
+                    loop.run()
+                }
+            }
+        }
+
+    @Test
     fun disposingHandledCallbackDoesNotKeepSchedulingRejectionNotifications() =
         assertDisposalStopsScheduling("__pendingCall({}).catch(error => { __rejection = error.message; })", pending = true)
 

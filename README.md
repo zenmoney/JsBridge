@@ -23,6 +23,23 @@ does not affect its session. The runtime captures the native message channel dur
 initialization, so hiding its global or replacing `postMessage` afterwards does not
 interrupt existing callbacks.
 
+## JavaScript event loop
+
+`JsEventLoop` is a coroutine scope bound to a single-threaded dispatcher.
+Call `attachTo` on that thread. The loop owns each attachment and releases it
+when the context closes. Consumers can access the loop through `context.eventLoop`.
+`run()` waits for child jobs, queued JavaScript work and observed callbacks.
+It can be called again. `runAndComplete()` also completes the scope and releases
+its scheduling resources once idle. Each context keeps its reference to the
+completed loop until the context closes. Both methods wait for lazy child jobs without starting
+them. The owner of a lazy job must start or cancel it. Call both methods from
+outside the loop's own scope.
+
+On completion or cancellation, the loop invokes `onCompletion` on its dispatcher
+after cleanup and before resuming callers. A listener failure
+reaches those callers. If the loop already failed, the original error is
+preserved and the listener failure is suppressed.
+
 `JsEventLoop.attachTo` accepts a `JsEventLoopPolicies` object with three fields:
 `timers` (`setTimeout`, `setInterval` and their clear functions), `immediate`
 (`setImmediate` and `clearImmediate`), and `nextTick` (`process.nextTick`).
@@ -90,8 +107,57 @@ Reattaching the same context keeps its original configuration. Observation cover
 only calls through the installed wrappers: earlier registrations, saved original
 functions and string timer handlers are excluded, and returned callback promises
 are not awaited. Observed intervals keep `run()` pending until cleared through a
-wrapped clear function. Queued event-loop callbacks continue to run while the loop
-awaits native Promises.
+wrapped clear function. The loop runs queued callbacks even while waiting for
+native Promises. The original scheduler runs observed callbacks, and the loop
+waits for them to finish or be cancelled.
+
+The loop keeps one queue of contexts ready to run `setImmediate` or
+`process.nextTick` callbacks. A context gets one turn, then moves to the back
+of the queue if it still has work. Each turn drains pending nextTicks or
+runs one immediate and its nextTicks. An exception interrupts `run()`.
+A later `run()` can process the remaining callbacks.
+
+Each replacement timer runs its own callback on the loop dispatcher, even
+before `run()` starts or after its caller is cancelled. An interval waits for
+the callback to return before scheduling its next firing. A Promise returned
+by the callback does not delay the next firing. Throwing from the timer
+callback fails the loop. Errors from nextTicks and immediates scheduled
+by the timer are reported by `run()`.
+
+Local engines drain Promise jobs before a top-level script or function call
+returns. A nested run waits for the outermost call to finish before executing
+that context's queued callbacks or declaring it idle. Local engines need no
+extra JavaScript call to check for idle unless they observe callbacks.
+Completing a local barrier leaves the ready queue intact. Only a snapshot
+or an explicit cancellation can retract a reported turn. Work that interrupts
+an idle check invalidates its outstanding replies.
+The loop uses `invokeAfterPendingTasks` to check for idle. A context with a
+separate queue runs the check after earlier scripts and their microtasks.
+It delivers earlier calls to native functions, including timer registrations,
+before reporting the result. If a native reply or another script is submitted
+during the check, the loop repeats it for that context.
+Arbitrary unresolved Promises and future external events are outside the check.
+
+A runtime that requires explicit job processing must run those jobs after
+outermost JS calls or schedule them independently on its own dispatcher.
+A Kotlin child job can be awaiting their result before the loop checks for idle.
+
+Plugin timers and pending Promises do not poll unrelated WebViews. Explicit
+JavaScript calls and turns with ready callbacks are synchronous. The WebView
+bridge can include work queued by a direct Promise continuation in the same
+turn's reply. Other runtimes can return immediately and signal new work later.
+
+Before waiting for observed callbacks or returning, the loop checks each
+initialized WebView asynchronously. The reply includes queue and observer
+changes whose notifications may still be in transit. The loop rechecks
+documents with observers to catch registrations made during the first check.
+Choosing `KEEP + SKIP` for all three groups leaves an unused WebView uninitialized.
+
+All documents share a 10-second budget per idle check. While observed callbacks
+are pending, the loop can still wait for a state change and check again. If it
+cannot confirm idle and has no known work to wait for, `run()` and
+`runAndComplete()` throw `JsEventLoopIdleTimeoutException`. The loop and
+its contexts remain open for a retry.
 
 When `JsWebViewContext()` owns the WebView, native navigation callbacks
 report a replacement document and release pending Promise waiters and observed

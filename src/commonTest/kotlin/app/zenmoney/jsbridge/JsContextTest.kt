@@ -14,10 +14,10 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestResult
-import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -330,7 +330,7 @@ abstract class JsContextTest {
 
     @Test
     fun cancelledWaitersLeaveTheLastAwaiterAndLatePromiseCompletionIntact() =
-        runTest {
+        runAsyncRuntimeTest {
             val eventLoop = JsEventLoop(coroutineContext).apply { attachTo(context) }
             try {
                 for (reject in listOf(false, true)) {
@@ -348,16 +348,12 @@ abstract class JsContextTest {
                                 }
                             }
                         waiters.dropLast(1).forEach { it.cancelAndJoin() }
-                        testScheduler.runCurrent()
+                        yield()
                         assertTrue(waiters.last().isActive)
 
                         eval(if (reject) "completeAwaitProbe(new Error('late rejection'))" else "completeAwaitProbe(42)")
                         val running = async(start = CoroutineStart.UNDISPATCHED) { eventLoop.run() }
-                        // WebView callbacks arrive from a real host queue; use a real deadline instead of virtual test time.
-                        val result =
-                            withContext(Dispatchers.Default) {
-                                withTimeout(5_000) { waiters.last().await() }
-                            }
+                        val result = withTimeout(5_000) { waiters.last().await() }
                         if (reject) {
                             assertEquals("late rejection", assertIs<JsException>(result.exceptionOrNull()).message)
                         } else {
@@ -406,8 +402,8 @@ abstract class JsContextTest {
     private fun setNativeRejectionHandledHandler(onRejectionHandled: (JsValue?) -> Unit) =
         setNativePromiseRejectionHandler("rejectionhandled", onRejectionHandled)
 
-    fun runTestWithEventLoop(testBody: suspend TestScope.(eventLoop: JsEventLoop) -> Unit): TestResult =
-        runTest {
+    fun runTestWithEventLoop(testBody: suspend CoroutineScope.(eventLoop: JsEventLoop) -> Unit): TestResult =
+        runAsyncRuntimeTest {
             val eventLoop =
                 JsEventLoop(coroutineContext).apply {
                     attachTo(this@JsContextTest.context)
@@ -2298,7 +2294,7 @@ abstract class JsContextTest {
 
     @Test
     fun completedEventLoopRemainsAttached() =
-        runTest {
+        runAsyncRuntimeTest {
             val eventLoop =
                 JsEventLoop(coroutineContext).apply {
                     attachTo(context)

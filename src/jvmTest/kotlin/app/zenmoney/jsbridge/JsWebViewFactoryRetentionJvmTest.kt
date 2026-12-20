@@ -2,12 +2,38 @@ package app.zenmoney.jsbridge
 
 import app.zenmoney.jsbridge.webview.TestJsWebView
 import app.zenmoney.jsbridge.webview.testJsWebViewContext
+import app.zenmoney.jsbridge.webview.withEngineBackedWebView
+import kotlinx.coroutines.test.runTest
 import java.lang.ref.WeakReference
 import kotlin.test.Test
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class JsWebViewFactoryRetentionJvmTest {
+    @Test
+    fun replacementFunctionsDoNotRetainEarlierWebViewSessions() =
+        runTest {
+            withEngineBackedWebView { backing, view ->
+                backing.evaluateScript("globalThis.sessions = []").close()
+                repeat(10) {
+                    val context = testJsWebViewContext { view }
+                    val loop = JsEventLoop(coroutineContext)
+                    try {
+                        loop.attachTo(context)
+                        backing.evaluateScript("sessions.push(new WeakRef($JS_RUNTIME_BRIDGE))").close()
+                    } finally {
+                        context.closeAsync().join()
+                        loop.cancel()
+                        loop.run()
+                    }
+                }
+                repeat(3) { backing.v8Runtime.lowMemoryNotification() }
+                // Only the most recently installed replacement functions remain on this page.
+                assertTrue(backing.evaluateScript("sessions.slice(0, -1).every(ref => !ref.deref())").use { it.boolean })
+            }
+        }
+
     @Test
     fun initializationReleasesTheFactoryCapture() {
         val (context, capture) = createContextWithFactoryCapture()

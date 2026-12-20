@@ -33,6 +33,36 @@ import kotlin.test.assertTrue
 
 class JsWebViewContextProtocolTest {
     @Test
+    fun staleIdleReplyCannotCompleteTheLoopDuringScriptExecution() =
+        runTest {
+            withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                val oldSnapshot = view.holdReply()
+                val running = async { loop.runAndComplete() }
+                testScheduler.runCurrent()
+                assertFalse(running.isCompleted)
+
+                val forward = view.onMessage
+                var completedDuringCall: Boolean? = null
+                view.delayTimerNotifications = true
+                view.onMessage = { message ->
+                    if (message.startsWith("""["r",""") || message.startsWith("""["q",""")) {
+                        view.onMessage = forward
+                        // Main can process the earlier snapshot while waiting for this script's reply.
+                        oldSnapshot()
+                        testScheduler.runCurrent()
+                        completedDuringCall = running.isCompleted
+                    }
+                    forward(message)
+                }
+                context.evaluateScript("globalThis.called = false; setImmediate(() => { called = true })").close()
+                view.flushTimerNotifications()
+                withTimeout(1_000) { running.await() }
+                assertEquals(false, completedDuringCall)
+                assertTrue(context.evaluateScript("called").use { it.boolean })
+            }
+        }
+
+    @Test
     fun dispatchedCallWaitsForTheScriptBeingWrappedAndRetainsItsArguments() =
         runTest {
             withTimerWebView(JsEventLoopPolicies()) { context, _, view ->
@@ -110,6 +140,7 @@ class JsWebViewContextProtocolTest {
     fun callBeforeAttachmentReleasesArgumentsOnTheOwnerAndDoesNotStrandIdleChecks() =
         runTest {
             val keep = TimerProtocol.keep
+            // KEEP + SKIP has no installation script. The barrier itself is the next owner entry.
             for (policies in listOf(JsEventLoopPolicies(), JsEventLoopPolicies(keep, keep, keep))) {
                 withTimerWebView(policies = null) { context, loop, view ->
                     var calls = 0
@@ -128,7 +159,7 @@ class JsWebViewContextProtocolTest {
                     loop.attachTo(context, policies)
                     withTimeout(1_000) { loop.run() }
                     assertEquals(0, calls)
-                    assertEquals(2, view.callbackReplies, "One discarded callback and the microtask checkpoint")
+                    assertEquals(1, view.callbackReplies)
                     assertTrue(context.evaluateScript("skipped").use { it.boolean })
 
                     context.evaluateScript("nativeCall(arg)").close()
@@ -418,6 +449,104 @@ class JsWebViewContextProtocolTest {
     }
 
     @Test
+    fun delayedNativeCallKeepsTheLoopOpenUntilItsReplyReachesJavaScript() =
+        runTest {
+            val keep = TimerProtocol.keep
+            for (policies in listOf(TimerProtocol.observeAll, JsEventLoopPolicies(keep, keep, keep))) {
+                withTimerWebView(policies) { context, loop, view ->
+                    var calls = 0
+                    context.globalThis["nativeCall"] = JsFunction(context) { JsNumber(++calls) }
+                    val release = view.holdMessage { it.startsWith("""["f",""") }
+                    context.evaluateScript("nativeCall().then(value => globalThis.done = value)").close()
+                    val running = async { loop.runAndComplete() }
+                    testScheduler.runCurrent()
+                    assertFalse(running.isCompleted)
+                    assertEquals(0, calls)
+                    release()
+                    withTimeout(1_000) { running.await() }
+                    assertEquals(1, calls)
+                    assertEquals(1, context.evaluateScript("done").use { it.int })
+                }
+            }
+        }
+
+    @Test
+    fun barrierWaitsForAnInFlightTimerCancellation() =
+        runTest {
+            withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                val release = view.holdMessage { it.contains("\"cancel\"") }
+                context.evaluateScript("clearInterval(setInterval(() => {}, 10))").close()
+                var delivered = false
+                context.invokeAfterPendingTasks {
+                    assertNull(it.getOrThrow())
+                    delivered = true
+                }
+                testScheduler.runCurrent()
+                assertFalse(delivered)
+                release()
+                testScheduler.runCurrent()
+                assertTrue(delivered)
+                withTimeout(100) { loop.runAndComplete() }
+            }
+        }
+
+    @Test
+    fun nativeReplyCanClearAnAlreadyReportedImmediate() = checkNativeReplyClear(wakeupFirst = true)
+
+    @Test
+    fun nativeReplyCanClearAnImmediateWhileItsWakeupIsInFlight() = checkNativeReplyClear(wakeupFirst = false)
+
+    private fun checkNativeReplyClear(wakeupFirst: Boolean) =
+        runTest {
+            withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                context.globalThis["nativeCall"] = JsFunction(context) { JsUndefined() }
+                val release = view.holdMessage { it.contains("\"drained\"") }
+                // Two microtasks put the native call behind the wakeup on the dispatcher.
+                val call = if (wakeupFirst) "Promise.resolve().then(() => {}).then(() => nativeCall())" else "nativeCall()"
+                context
+                    .evaluateScript(
+                        """
+                        const id = setImmediate(() => { throw Error('Cleared immediate ran'); });
+                        $call.then(() => clearImmediate(id));
+                        """.trimIndent(),
+                    ).close()
+                testScheduler.runCurrent()
+                assertEquals(listOf("queued", "drained"), view.nativeEvents)
+                view.resetTraffic()
+                withTimeout(1_000) { loop.run() }
+                release()
+                assertEquals(0, view.blockingFunctionCalls)
+            }
+        }
+
+    @Test
+    fun dispatchedScriptInvalidatesAnIdleCheckBeforeItsWakeupArrives() =
+        runTest {
+            for (withResult in listOf(false, true)) {
+                withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                    val start = context.evaluateScript("globalThis.calls = 0; () => { setImmediate(() => calls++); }") as JsFunction
+                    val release = view.holdReply()
+                    val running = async { loop.runAndComplete() }
+                    testScheduler.runCurrent()
+                    assertFalse(running.isCompleted)
+
+                    view.delayTimerNotifications = true
+                    start.use {
+                        if (withResult) {
+                            context.invokeAfterPendingTasks(it) { result -> assertSame(context.UNDEFINED, result.getOrThrow()) }
+                        } else {
+                            context.invokeAfterPendingTasks(it)
+                        }
+                    }
+                    release()
+                    withTimeout(1_000) { running.await() }
+                    assertEquals(1, context.evaluateScript("calls").use { it.int })
+                    view.flushTimerNotifications()
+                }
+            }
+        }
+
+    @Test
     fun dispatchedCallsWaitForEarlierNativeCallsEvenWhenTheyArriveOutOfOrder() =
         runTest {
             withTimerWebView { context, _, view ->
@@ -440,6 +569,38 @@ class JsWebViewContextProtocolTest {
                 release()
                 testScheduler.runCurrent()
                 assertEquals(listOf("second", "first", "ready", "failed"), events)
+            }
+        }
+
+    @Test
+    fun nativeCallDeliveryDoesNotAwaitTheReturnedPromise() =
+        runTest {
+            withTimerWebView { context, loop, view ->
+                context.globalThis["nativeCall"] = JsFunction(context) { eval("new Promise(() => {})") }
+                val release = view.holdMessage { it.startsWith("""["f",""") }
+                context.evaluateScript("nativeCall()").close()
+                val running = async { loop.runAndComplete() }
+                testScheduler.runCurrent()
+                assertFalse(running.isCompleted)
+                release()
+                withTimeout(1_000) { running.await() }
+            }
+        }
+
+    @Test
+    fun failedAttachmentIgnoresLateNotificationBeforeRetry() =
+        runTest {
+            withTimerWebView(policies = null) { context, loop, view ->
+                view.delayTimerNotifications = true
+                view.failTickExtraction = true
+                assertFailsWith<IllegalStateException> { loop.attachTo(context) }
+                assertEquals(1, view.delayedNotifications.size)
+                view.resetTraffic()
+                view.flushTimerNotifications()
+                testScheduler.runCurrent()
+                assertEquals(1, view.callbackReplies)
+                loop.attachTo(context)
+                withTimeout(1_000) { loop.runAndComplete() }
             }
         }
 

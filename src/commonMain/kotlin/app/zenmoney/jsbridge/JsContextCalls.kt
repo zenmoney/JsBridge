@@ -10,6 +10,12 @@ import kotlin.coroutines.resume
 /** Check the context before and after the call. Drain deferred actions on return from the outermost call. */
 internal inline fun <T> JsContext.withNativeCall(block: () -> T): T = core.withNativeCall(block)
 
+/**
+ * Reentrant execution may start a new script or append actions after an idle check.
+ * The check itself can resume the loop inline, so only actions still in the queue count.
+ */
+internal val JsContext.hasPendingNativeWork: Boolean get() = core.isInNativeCall || core.hasDeferredActions
+
 /** Return true if the current call prevented immediate execution and [action] was queued. */
 internal inline fun JsContext.deferIfInNativeCall(crossinline action: () -> Unit): Boolean {
     if (!core.isInNativeCall) return false

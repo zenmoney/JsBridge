@@ -3,6 +3,7 @@ package app.zenmoney.jsbridge
 import app.zenmoney.jsbridge.eventloop.eventLoopScript
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.async
@@ -263,6 +264,268 @@ class JsEngineContextTest : JsContextTest() {
     }
 
     @Test
+    fun microtaskEvaluationPreservesTickFailureAndTheRemainingCallbacks() =
+        runTest {
+            val loop = JsEventLoop(coroutineContext).apply { attachTo(context) }
+            try {
+                context.globalThis["nested"] = JsFunction(context) { eval("globalThis.value = 41") }
+                context
+                    .evaluateScript(
+                        """
+                        setImmediate(() => {
+                            Promise.resolve().then(() => nested());
+                            throw new Error("boom");
+                        });
+                        setImmediate(() => value++);
+                        """.trimIndent(),
+                    ).close()
+                assertEquals("boom", assertFailsWith<JsException> { loop.run() }.message)
+                assertEquals(41, context.evaluateScript("value").use { it.int })
+                loop.runAndComplete()
+                assertEquals(42, context.evaluateScript("value").use { it.int })
+            } finally {
+                loop.cancel()
+            }
+        }
+
+    @Test
+    fun nestedRunAndCompleteWaitsForWorkAddedByDeferredCalls() =
+        runTest(UnconfinedTestDispatcher()) {
+            val loop = JsEventLoop(coroutineContext).apply { attachTo(context) }
+            val caller = this
+            lateinit var running: Deferred<Unit>
+            try {
+                context.globalThis["startLoop"] =
+                    JsFunction(context) {
+                        running = caller.async(start = CoroutineStart.UNDISPATCHED) { loop.runAndComplete() }
+                        JsUndefined()
+                    }
+                context.globalThis["defer"] =
+                    JsFunction(context) {
+                        context.invokeAfterPendingTasks(it.first() as JsFunction)
+                        JsUndefined()
+                    }
+                context
+                    .evaluateScript(
+                        """
+                        globalThis.called = false;
+                        defer(() => defer(() => setImmediate(() => called = true)));
+                        startLoop();
+                        """.trimIndent(),
+                    ).close()
+                running.await()
+                assertTrue(context.evaluateScript("called").use { it.boolean })
+            } finally {
+                loop.cancel()
+            }
+        }
+
+    @Test
+    fun closingOneContextWaitsForTheOtherContextsCurrentScript() =
+        runTest(UnconfinedTestDispatcher()) {
+            val first = context
+            JsEngineContext().use { second ->
+                val loop = JsEventLoop(coroutineContext)
+                try {
+                    loop.attachTo(first)
+                    loop.attachTo(second)
+                    second.globalThis["closeFirst"] =
+                        JsFunction(second) {
+                            first.close()
+                            JsUndefined()
+                        }
+                    lateinit var running: Deferred<Unit>
+                    assertFailsWith<JsContextClosedException> {
+                        first.withNativeCall {
+                            running = async(start = CoroutineStart.UNDISPATCHED) { loop.runAndComplete() }
+                            // The second context had already reported idle when the first one detached.
+                            second.evaluateScript("globalThis.called = false; closeFirst(); setImmediate(() => called = true)").close()
+                        }
+                    }
+                    running.await()
+                    assertTrue(second.evaluateScript("called").use { it.boolean })
+                } finally {
+                    loop.cancel()
+                }
+            }
+        }
+
+    @Test
+    fun nestedRunAndCompleteWaitsForMicrotasksAndTheirTimers() =
+        runTest(UnconfinedTestDispatcher()) {
+            val loop = JsEventLoop(coroutineContext).apply { attachTo(context) }
+            val events = mutableListOf<String>()
+            val caller = this
+            try {
+                context.globalThis["mark"] =
+                    JsFunction(context) {
+                        events.add(it[0].string)
+                        JsUndefined()
+                    }
+                context.globalThis["startLoop"] =
+                    JsFunction(context) {
+                        caller.launch(start = CoroutineStart.UNDISPATCHED) {
+                            loop.runAndComplete()
+                            events.add("completed")
+                        }
+                        JsUndefined()
+                    }
+                context
+                    .evaluateScript(
+                        """
+                        const cancelled = setImmediate(() => mark("cancelled"));
+                        setImmediate(() => mark("immediate"));
+                        Promise.resolve().then(() => {
+                            mark("microtask");
+                            setTimeout(() => mark("timer"), 4);
+                        });
+                        startLoop();
+                        clearImmediate(cancelled);
+                        clearTimeout(setTimeout(() => mark("cancelled"), 0));
+                        mark("sync");
+                        """.trimIndent(),
+                    ).close()
+                testScheduler.advanceUntilIdle()
+                assertEquals(listOf("sync", "microtask", "immediate", "timer", "completed"), events)
+            } finally {
+                loop.cancel()
+            }
+        }
+
+    @Test
+    fun readyContextsTakeTurnsInOrderOfReadiness() =
+        runTest {
+            JsEngineContext().use { other ->
+                val loop = JsEventLoop(coroutineContext)
+                val events = mutableListOf<String>()
+                try {
+                    for (owner in listOf(context, other)) {
+                        loop.attachTo(owner)
+                        owner.globalThis["mark"] =
+                            JsFunction(owner) {
+                                events.add(it[0].string)
+                                JsUndefined()
+                            }
+                    }
+                    other.evaluateScript("setImmediate(mark, 'b1'); setImmediate(mark, 'b2'); setImmediate(mark, 'b3')").close()
+                    context.evaluateScript("setImmediate(mark, 'a1'); setImmediate(mark, 'a2')").close()
+                    loop.runAndComplete()
+                    assertEquals(listOf("b1", "a1", "b2", "a2", "b3"), events)
+                } finally {
+                    loop.cancel()
+                }
+            }
+        }
+
+    @Test
+    fun runResumesQueuedCallbacksAfterAnException() =
+        runTest {
+            val loop = JsEventLoop(coroutineContext).apply { attachTo(context) }
+            try {
+                for (schedule in listOf("setImmediate", "process.nextTick")) {
+                    val callbacks =
+                        """
+                        $schedule(() => { throw new Error("boom"); });
+                        $schedule(() => resolve(42));
+                        """.trimIndent()
+                    val timer = "setTimeout(() => { $callbacks }, 0)"
+                    for (script in listOf(callbacks, timer)) {
+                        for (beforeRun in listOf(false, true)) {
+                            context.evaluateScript("new Promise(resolve => { $script })").use { promise ->
+                                val result = async(start = CoroutineStart.UNDISPATCHED) { promise.awaitEscaped().use { it.int } }
+                                if (beforeRun) testScheduler.runCurrent()
+                                assertEquals("boom", assertFailsWith<JsException> { loop.run() }.message)
+                                withTimeout(1_000) { loop.run() }
+                                assertEquals(42, result.await())
+                            }
+                        }
+                    }
+                }
+                loop.runAndComplete()
+            } finally {
+                loop.cancel()
+            }
+        }
+
+    @Test
+    fun timersAndQueuedCallbacksWaitForInstallationWithEagerDispatcher() =
+        runTest(UnconfinedTestDispatcher()) {
+            val loop = JsEventLoop(coroutineContext)
+            val caller = this
+            try {
+                context.globalThis["start"] =
+                    JsFunction(context) {
+                        caller.launch(start = CoroutineStart.UNDISPATCHED) { loop.runAndComplete() }
+                        JsUndefined()
+                    }
+                context
+                    .evaluateScript(
+                        """
+                        globalThis.calls = [];
+                        let failOnce = true;
+                        Object.defineProperty(globalThis, "process", { configurable: true, get() {
+                            setTimeout(() => calls.push("timer"), 0);
+                            if (failOnce) {
+                                failOnce = false;
+                                throw new Error("failed");
+                            }
+                            setImmediate(() => calls.push("immediate"));
+                            start();
+                            return {};
+                        }});
+                        """.trimIndent(),
+                    ).close()
+                assertFailsWith<JsException> { loop.attachTo(context) }
+                loop.attachTo(context)
+                testScheduler.advanceUntilIdle()
+                assertEquals("immediate,timer", context.evaluateScript("calls.sort().join(',')").use { it.string })
+            } finally {
+                loop.cancel()
+            }
+        }
+
+    @Test
+    fun timerYieldsToAnotherReadyContextBeforeRepeatingItsOwnCallbacks() =
+        runTest {
+            val first = context
+            JsEngineContext().use { other ->
+                val loop =
+                    JsEventLoop(coroutineContext).apply {
+                        attachTo(first)
+                        attachTo(other)
+                    }
+                try {
+                    other.globalThis["stop"] =
+                        JsFunction(other) {
+                            first.evaluateScript("stopped = true").close()
+                            JsUndefined()
+                        }
+                    first.globalThis["queueStop"] =
+                        JsFunction(first) {
+                            other.evaluateScript("setImmediate(stop)").close()
+                            JsUndefined()
+                        }
+                    first
+                        .evaluateScript(
+                            """
+                            globalThis.stopped = false;
+                            globalThis.iterations = 0;
+                            function work() {
+                                if (!stopped && ++iterations < 100) setImmediate(work);
+                            }
+                            setTimeout(() => { queueStop(); setImmediate(work); }, 1);
+                            """.trimIndent(),
+                        ).close()
+                    loop.runAndComplete()
+                    assertEquals(0, first.evaluateScript("iterations").use { it.int })
+                    assertTrue(first.evaluateScript("stopped").use { it.boolean })
+                } finally {
+                    loop.cancel()
+                }
+            }
+        }
+
+    @Test
     fun failedDeferredCallbackReportsItsErrorAfterDrainingTheQueue() {
         var completed = false
         val failure = IllegalStateException("callback failed")
@@ -368,6 +631,24 @@ class JsEngineContextTest : JsContextTest() {
         assertTrue(context.closeAsync().isCompleted)
         assertFalse(called)
     }
+
+    @Test
+    fun closingOneContextPreservesTheOtherContextsTimerWithTheSameId() =
+        runTest {
+            val loop = JsEventLoop(coroutineContext).apply { attachTo(context) }
+            try {
+                val timer = context.evaluateScript("globalThis.done = false; setTimeout(() => { done = true }, 15)").use { it.int }
+                JsContext().use { other ->
+                    loop.attachTo(other)
+                    assertEquals(timer, other.evaluateScript("setInterval(() => {}, 100)").use { it.int })
+                }
+                withTimeout(1_000) { loop.runAndComplete() }
+                assertTrue(context.evaluateScript("done").use { it.boolean })
+                assertEquals(15L, testScheduler.currentTime)
+            } finally {
+                loop.cancel()
+            }
+        }
 
     @Test
     fun closingAfterResolveDoesNotReturnAClosedValue() = assertCloseAfterResolve("42", null)
@@ -587,7 +868,7 @@ class JsEngineContextTest : JsContextTest() {
         }
 
     @Test
-    fun runsZeroDelayTimeoutWithEagerDispatcher() =
+    fun zeroDelayTimersKeepTheirOrderAndCancellationWithEagerDispatcher() =
         runTest(UnconfinedTestDispatcher()) {
             val eventLoop =
                 JsEventLoop(coroutineContext).apply {
@@ -595,16 +876,20 @@ class JsEngineContextTest : JsContextTest() {
                 }
             context.evaluateScript(
                 """
-                globalThis.zeroDelayTimeoutCalled = false;
-                setTimeout(() => {
-                    globalThis.zeroDelayTimeoutCalled = true;
-                }, 0);
+                globalThis.calls = [];
+                setImmediate(() => {
+                    for (let i = 0; i < 8; ++i) {
+                        const id = setTimeout(() => calls.push(i), 0);
+                        if (i % 2 === 0) clearTimeout(id);
+                    }
+                    Promise.resolve().then(() => calls.push("microtask"));
+                });
                 """.trimIndent(),
             )
 
             eventLoop.runAndComplete()
 
-            assertEquals(JsBoolean(context, true), context.evaluateScript("zeroDelayTimeoutCalled"))
+            assertEquals("microtask,1,3,5,7", context.evaluateScript("calls.join(',')").use { it.string })
         }
 
     @Test
@@ -616,6 +901,18 @@ class JsEngineContextTest : JsContextTest() {
                 }
             eventLoop.runAndComplete()
 
+            assertClosedEventLoopRejectsNativeTimers()
+        }
+
+    @Test
+    fun lateWakeupSynchronouslyDisablesClosedQueuesAndPreservesNativeTimerErrors() =
+        runTest {
+            val loop = JsEventLoop(coroutineContext)
+            loop.attachTo(context)
+            loop.runAndComplete()
+            context.evaluateScript("setImmediate(() => {})").close()
+            val failure = assertFailsWith<JsException> { context.evaluateScript("process.nextTick(() => {})") }
+            assertEquals("JsEventLoop is closed", failure.message)
             assertClosedEventLoopRejectsNativeTimers()
         }
 

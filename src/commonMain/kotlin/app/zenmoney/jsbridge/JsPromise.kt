@@ -95,7 +95,7 @@ fun JsPromise(
                 owner.runIfOpen {
                     promiseScope.settle(resolve, reject, produce)
                     // A deferred executor can start after the loop is already waiting for the JS result.
-                    eventLoop.requestTick()
+                    eventLoop.signalWorkAvailable()
                 }
             }
         val registration = owner.invokeOnClose { job.cancel() }

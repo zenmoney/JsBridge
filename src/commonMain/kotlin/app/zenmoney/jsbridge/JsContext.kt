@@ -45,6 +45,8 @@ expect sealed class JsContext(
      * The context must process its jobs independently of this check.
      *
      * Queued implementations deliver earlier JS-to-native calls before completing the check.
+     * Notifications covered by the snapshot may arrive later. Implementations report scripts and
+     * native replies submitted during a check via [JsEventLoop.onScriptSubmitted].
      * [onResult] runs on the owning dispatcher, possibly inline. A successful result borrows
      * the value for the callback, or contains null if no function was supplied. JS exceptions
      * are failures. Without a callback, both the value and JS exceptions are discarded.
@@ -491,6 +493,7 @@ internal class JsContextCore(
 
     val isInNativeCall: Boolean get() = nativeCallDepth > 0
     val shouldDeferNativeAction: Boolean get() = isInNativeCall || isDrainingActions
+    val hasDeferredActions: Boolean get() = !deferredActions.isNullOrEmpty()
 
     // A native call can re-enter JS or close the context. JsValue results must be new
     // wrappers or context singletons so they can be released if delivery fails.
@@ -838,6 +841,7 @@ internal class JsContextCore(
 
         runCatching { _valueReferences?.close() }.onFailure(::recordFailure)
         _valueReferences = null
+        // Public close handlers may run on another thread. This callback runs before releasing JS values.
         runCatching { eventLoop?.detachFrom(context) }.onFailure(::recordFailure)
         scopeValuesPool = null
         runCatching { _scope.also { _scope = null }?.close() }.onFailure(::recordFailure)
@@ -941,3 +945,7 @@ val JsContext.id: Int
 
 val JsContext.eventLoop: JsEventLoop?
     get() = core.eventLoop
+
+internal fun JsContext.setEventLoop(loop: JsEventLoop?) {
+    core.eventLoop = loop
+}

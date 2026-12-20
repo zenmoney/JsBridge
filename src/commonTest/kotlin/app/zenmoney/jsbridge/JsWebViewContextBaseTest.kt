@@ -10,10 +10,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.TestScope
-import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -22,8 +21,6 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 abstract class JsWebViewContextBaseTest : JsContextTest() {
-    protected open fun runBrowserTimerTest(block: suspend TestScope.() -> Unit) = runTest { block() }
-
     @Test
     fun createObjectReturnsDistinctPlainObjects() {
         jsScoped(context) {
@@ -199,8 +196,8 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
     }
 
     @Test
-    fun runWaitsForChildLaunchedDuringMicrotaskCheckpoint() =
-        runTest {
+    fun runWaitsForChildLaunchedDuringIdleCheck() =
+        runAsyncRuntimeTest {
             val eventLoop =
                 JsEventLoop(coroutineContext).apply {
                     attachTo(context)
@@ -216,7 +213,7 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
                     childCanComplete.await()
                 }
 
-            testScheduler.runCurrent()
+            yield()
 
             assertFalse(runCall.isCompleted)
             childCanComplete.complete(Unit)
@@ -227,7 +224,7 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
 
     @Test
     fun observedTimersPreserveExistingIntervalsAndTheirCancellation() =
-        runBrowserTimerTest {
+        runAsyncRuntimeTest {
             context
                 .evaluateScript(
                     """
@@ -286,7 +283,7 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
 
     @Test
     fun runWaitsForObservedTimeoutAndTimeoutScheduledByItsCallback() =
-        runBrowserTimerTest {
+        runAsyncRuntimeTest {
             val eventLoop = JsEventLoop(coroutineContext)
             try {
                 eventLoop.attachTo(
@@ -318,26 +315,20 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
         }
 
     @Test
-    fun runWaitsForObservedIntervalUntilItIsCleared() =
-        runBrowserTimerTest {
+    fun runWaitsForObservedIntervalScheduledBySetImmediate() =
+        runAsyncRuntimeTest {
             val eventLoop = JsEventLoop(coroutineContext)
             try {
-                eventLoop.attachTo(
-                    context,
-                    policies =
-                        JsEventLoopPolicies(
-                            timers = JsEventLoopPolicy(OBSERVE, SKIP),
-                            immediate = JsEventLoopPolicy(KEEP, SKIP),
-                            nextTick = JsEventLoopPolicy(KEEP, SKIP),
-                        ),
-                )
+                eventLoop.attachTo(context, JsEventLoopPolicies(timers = JsEventLoopPolicy(OBSERVE, SKIP)))
                 context
                     .evaluateScript(
                         """
                         globalThis.observedIntervalTicks = 0;
-                        globalThis.observedInterval = setInterval(() => {
-                            if (++observedIntervalTicks === 3) clearTimeout(observedInterval);
-                        }, 10);
+                        setImmediate(() => {
+                            globalThis.observedInterval = setInterval(() => {
+                                if (++observedIntervalTicks === 3) clearTimeout(observedInterval);
+                            }, 10);
+                        });
                         """.trimIndent(),
                     ).close()
 
@@ -352,7 +343,7 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
 
     @Test
     fun navigationInOwnedWebViewReleasesPendingPromiseAndObservedInterval() =
-        runBrowserTimerTest {
+        runAsyncRuntimeTest {
             val loop = JsEventLoop(coroutineContext)
             try {
                 val observe = JsEventLoopPolicy(OBSERVE, SKIP)
@@ -381,7 +372,7 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
 
     @Test
     fun iframeNavigationKeepsTheOwnedWebViewSession() =
-        runBrowserTimerTest {
+        runAsyncRuntimeTest {
             val loop = JsEventLoop(coroutineContext)
             try {
                 val observe = JsEventLoopPolicy(OBSERVE, SKIP)
@@ -407,8 +398,8 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
         }
 
     @Test
-    fun runSynchronizesObservedTimerRegistrationsQueuedByBrowserMicrotasks() =
-        runBrowserTimerTest {
+    fun runWaitsForObservedTimersRegisteredByBrowserMicrotasks() =
+        runAsyncRuntimeTest {
             val eventLoop = JsEventLoop(coroutineContext)
             try {
                 eventLoop.attachTo(
@@ -420,11 +411,15 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
                             nextTick = JsEventLoopPolicy(KEEP, SKIP),
                         ),
                 )
+                context.globalThis["nativeCall"] = JsFunction(context) { JsNumber(42) }
                 context
                     .evaluateScript(
                         """
                         globalThis.microtaskTimerFinished = false;
-                        Promise.resolve().then(() => {
+                        let chain = Promise.resolve();
+                        for (let i = 0; i < 500; i++) chain = chain.then(() => {});
+                        chain.then(async () => {
+                            for (let i = 0; i < 16; i++) await nativeCall();
                             setTimeout(() => { microtaskTimerFinished = true; }, 20);
                         });
                         """.trimIndent(),
@@ -441,7 +436,7 @@ abstract class JsWebViewContextBaseTest : JsContextTest() {
 
     @Test
     fun cancellingObserverRestoresBrowserFunctionsAndPreservesPendingCallbacks() =
-        runBrowserTimerTest {
+        runAsyncRuntimeTest {
             context
                 .evaluateScript(
                     """
