@@ -12,6 +12,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -136,6 +137,28 @@ class JsEventLoopIdleCheckTest {
                     assertEquals(10, fast.evaluateScript("n").use { it.int })
                     assertEquals(1, requests)
                 }
+            }
+        }
+
+    @Test
+    fun cancellingChildrenReleasesTimerCallbacksWhileTheLoopIsStillOpen() =
+        runTest {
+            withTimerWebView(policies = null) { context, loop, view ->
+                context.evaluateScript(jsCaptureTimerMaps).close()
+                loop.attachTo(context)
+                context.evaluateScript("globalThis.Map = __originalMap; for (let i=0; i<100; i++) setInterval(()=>{},1000)").close()
+                testScheduler.runCurrent()
+                view.resetTraffic()
+                loop.coroutineContext.cancelChildren()
+                loop.run()
+                assertEquals(2, view.functionCalls) // One cleanup and one idle check.
+                assertEquals(0, view.callbackReplies)
+                assertEquals(emptyList(), view.nativeEvents)
+                assertEquals(0, context.evaluateScript("__timerMaps[0].size").use { it.int })
+                assertEquals(0, view.blockingFunctionCalls)
+                context.evaluateScript("globalThis.calls = 0; setTimeout(() => calls++, 1)").close()
+                loop.runAndComplete()
+                assertEquals(1, context.evaluateScript("calls").use { it.int })
             }
         }
 

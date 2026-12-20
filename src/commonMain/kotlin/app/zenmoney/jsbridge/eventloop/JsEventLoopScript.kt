@@ -68,6 +68,9 @@ internal fun eventLoopScript(
                 ? runtime.asNotification(nativeTimerEvent, "cancellable") : nativeTimerEvent;
             return {
                 has(id) { return scheduled.has(id); },
+                release(ids) {
+                    for (const id of ids.split(",")) scheduled.delete(Number(id));
+                },
                 schedule(callback, args, delay, shouldRepeat) {
                     validateCallback(callback);
                     // A synchronous engine reports the original native exception and its cause.
@@ -483,7 +486,12 @@ internal fun eventLoopScript(
             if (!queued) queueWakeup = null;
             return encodeState(queued);
         }
-        function dispose (rollback = false) { disposeBinding(rollback); }
+        // Share the installation handle for rollback, disposal and selective timer cancellation.
+        // Registering a timer only transfers its numeric id and delay.
+        function dispose (rollback = false, timerIds) {
+            if (timerIds === undefined) disposeBinding(rollback);
+            else nativeTimerScheduler.release(timerIds);
+        }
         Object.defineProperties(dispose, {
             tick: { value: hasTick ? tick : null },
             readState: { value: readState },

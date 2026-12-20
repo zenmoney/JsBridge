@@ -8,6 +8,8 @@ import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -62,6 +64,30 @@ class JsEngineContextTest : JsContextTest() {
             assertEquals(1, eval("reads").int)
         }
     }
+
+    @Test
+    fun cancellingATimerBeforeItsFirstDispatchOnlyRemovesThatTimer() =
+        runTest {
+            val loop = JsEventLoop(coroutineContext)
+            try {
+                context.evaluateScript(jsCaptureTimerMaps).close()
+                loop.attachTo(context)
+                context.evaluateScript("globalThis.Map = __originalMap; setInterval(() => {}, 1)").close()
+                val first =
+                    loop.coroutineContext.job.children
+                        .single()
+                context.evaluateScript("setInterval(() => {}, 1)").close()
+                first.cancel()
+                testScheduler.runCurrent()
+                assertEquals(1, context.evaluateScript("__timerMaps[0].size").use { it.int })
+                loop.coroutineContext.cancelChildren()
+                loop.run()
+                assertEquals(0, context.evaluateScript("__timerMaps[0].size").use { it.int })
+                loop.runAndComplete()
+            } finally {
+                loop.cancel()
+            }
+        }
 
     @Test
     fun asyncNotificationsCanBePostedWithoutReturningAPromise() {

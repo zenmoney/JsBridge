@@ -230,6 +230,43 @@ class JsWebViewEventLoopLifecycleTest {
         }
 
     @Test
+    fun repeatedChildCancellationCannotDiscardPendingTimerCleanup() =
+        runTest {
+            withTimerWebView(policies = null) { context, loop, view ->
+                context.evaluateScript(jsCaptureTimerMaps).close()
+                loop.attachTo(context)
+                context.evaluateScript("globalThis.Map = __originalMap; for (let i = 0; i < 10; ++i) setInterval(() => {}, 100)").close()
+                testScheduler.runCurrent()
+                assertEquals(10, context.evaluateScript("__timerMaps[0].size").use { it.int })
+                view.resetTraffic()
+                loop.coroutineContext.cancelChildren()
+                loop.coroutineContext.cancelChildren()
+                withTimeout(1_000) { loop.run() }
+                assertEquals(2, view.functionCalls)
+                assertEquals(emptyList(), view.nativeEvents)
+                assertEquals(0, view.blockingFunctionCalls)
+                assertEquals(0, context.evaluateScript("__timerMaps[0].size").use { it.int })
+            }
+        }
+
+    @Test
+    fun completingAfterChildCancellationReleasesAlreadyRegisteredTimers() =
+        runTest {
+            withTimerWebView(policies = null) { context, loop, view ->
+                context.evaluateScript(jsCaptureTimerMaps).close()
+                loop.attachTo(context)
+                context.evaluateScript("globalThis.Map = __originalMap; setInterval(() => {}, 100)").close()
+                testScheduler.runCurrent()
+                assertEquals(1, context.evaluateScript("__timerMaps[0].size").use { it.int })
+                loop.coroutineContext.cancelChildren()
+                view.resetTraffic()
+                loop.runAndComplete()
+                assertEquals(0, view.blockingFunctionCalls)
+                assertEquals(0, context.evaluateScript("__timerMaps[0].size").use { it.int })
+            }
+        }
+
+    @Test
     fun failingTimerReleasesOtherReplacementTimers() =
         runTest {
             val loop = JsEventLoop(coroutineContext)

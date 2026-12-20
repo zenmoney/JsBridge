@@ -93,6 +93,37 @@ class JsEventLoopCancellationTest {
         }
 
     @Test
+    fun cancellingChildrenInsideAnInstallationGetterReleasesTheTimer() =
+        runTest(UnconfinedTestDispatcher()) {
+            JsEngineContext().use { context ->
+                val loop = JsEventLoop(coroutineContext)
+                try {
+                    context.globalThis["cancelJobs"] =
+                        JsFunction(context) {
+                            loop.coroutineContext.cancelChildren()
+                            JsUndefined()
+                        }
+                    context.evaluateScript(jsCaptureTimerMaps).close()
+                    context
+                        .evaluateScript(
+                            """
+                            Object.defineProperty(globalThis, "process", { configurable: true, get() {
+                                setInterval(() => {}, 1000);
+                                cancelJobs();
+                                return {};
+                            }});
+                            """.trimIndent(),
+                        ).close()
+                    loop.attachTo(context)
+                    assertEquals(0, context.evaluateScript("__timerMaps[0].size").use { it.int })
+                    withTimeout(100) { loop.runAndComplete() }
+                } finally {
+                    loop.cancel()
+                }
+            }
+        }
+
+    @Test
     fun completionListenerRunsBeforeCallersOnOtherDispatchersResume() =
         runTest {
             val loop = JsEventLoop(StandardTestDispatcher(testScheduler))

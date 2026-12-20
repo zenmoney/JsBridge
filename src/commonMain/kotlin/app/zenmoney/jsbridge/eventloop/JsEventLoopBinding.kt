@@ -11,6 +11,7 @@ import app.zenmoney.jsbridge.JsEventLoopPolicy.MissingApiAction
 import app.zenmoney.jsbridge.JsFunction
 import app.zenmoney.jsbridge.JsNumber
 import app.zenmoney.jsbridge.JsScope
+import app.zenmoney.jsbridge.JsString
 import app.zenmoney.jsbridge.JsUndefined
 import app.zenmoney.jsbridge.JsValue
 import app.zenmoney.jsbridge.awaitNativeCallCompletion
@@ -33,11 +34,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import kotlin.math.abs
 
@@ -76,6 +80,7 @@ internal class JsEventLoopBinding(
     }
 
     private val timerJobs = MutableIntObjectMap<Job>(0)
+    private var cancelledTimerIds: StringBuilder? = null
     private val cancelledBeforeRegistration = MutableIntSet(0)
     private val timerLock = Mutex()
     private var queueRevision = 0L
@@ -246,9 +251,10 @@ internal class JsEventLoopBinding(
         isClosed = true
         cancelIdleCheck()
         // An accessor can enqueue work even while attaching to an already completed loop.
-        val needsDisposal = !drained || hasObservers || timerJobs.isNotEmpty()
+        val needsDisposal = !drained || hasObservers || timerJobs.isNotEmpty() || cancelledTimerIds != null
         timerJobs.forEachValue { it.cancel() }
         timerJobs.clear()
+        cancelledTimerIds = null
         cancelledBeforeRegistration.clear()
         tickFunction?.close()
         disposeFunction?.use { dispose ->
@@ -263,13 +269,38 @@ internal class JsEventLoopBinding(
         readStateFunction?.close()
     }
 
+    private suspend fun releaseCancelledTimer(id: Int) {
+        val ids = cancelledTimerIds
+        if (ids != null) {
+            ids.append(',').append(id)
+            return
+        }
+        cancelledTimerIds = StringBuilder().append(id)
+        // Let other timers cancelled by the same cancelChildren() join this batch.
+        // The first timer remains a child until the command has been submitted.
+        if (context.hasAsyncNativeCallbacks) withContext(NonCancellable) { yield() }
+        // An accessor may cancel a timer before install() receives the disposal function.
+        if (disposeFunction != null) flushCancelledTimers()
+    }
+
+    private fun flushCancelledTimers() {
+        val batch = cancelledTimerIds ?: return
+        cancelledTimerIds = null
+        context.runIfOpen {
+            jsScoped(context) {
+                context.invokeAfterPendingTasks(checkNotNull(disposeFunction), listOf(JsBoolean(false), JsString(batch.toString())))
+            }
+        }
+    }
+
     private fun scheduleTimer(
         id: Int,
         delayMs: Long,
     ) {
         if (cancelledBeforeRegistration.remove(id)) return
         val owner = host.requireTimerScope()
-        // Register on the owner thread before the first suspension.
+        // Register on the owner thread before the first suspension. Even immediate
+        // cancelChildren() will now execute the cleanup in finally.
         owner.launch(start = CoroutineStart.UNDISPATCHED) {
             timerJobs[id] = coroutineContext.job
             try {
@@ -284,7 +315,10 @@ internal class JsEventLoopBinding(
                     if (delayMs <= 0L) yield()
                 } while (true)
             } finally {
-                timerJobs.remove(id)
+                // JS clear already removed the entry. Whole-loop disposal clears all timers together.
+                if (timerJobs.remove(id) != null && !isActive && owner.isActive && !isClosed) {
+                    releaseCancelledTimer(id)
+                }
             }
         }
     }
@@ -342,6 +376,7 @@ internal class JsEventLoopBinding(
                     eventLoopScript(policies, context.hasAsyncNativeCallbacks),
                     "nativeTimerEvent" to nativeTimerEvent,
                 ).let { captureFunctions(it as JsFunction, policies) }
+                flushCancelledTimers()
             } catch (error: Throwable) {
                 // In-flight events from a failed attachment must not affect a later retry.
                 areTimerEventsEnabled = false
