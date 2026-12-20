@@ -3,10 +3,29 @@
 package app.zenmoney.jsbridge
 
 import kotlinx.coroutines.DisposableHandle
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.coroutines.resume
 
 /** Check the context before and after the call. Drain deferred actions on return from the outermost call. */
 internal inline fun <T> JsContext.withNativeCall(block: () -> T): T = core.withNativeCall(block)
+
+/** Return true if the current call prevented immediate execution and [action] was queued. */
+internal inline fun JsContext.deferIfInNativeCall(crossinline action: () -> Unit): Boolean {
+    if (!core.isInNativeCall) return false
+    core.afterNativeCalls { action() }
+    return true
+}
+
+internal suspend fun JsContext.awaitNativeCallCompletion() {
+    if (!core.isInNativeCall) return
+    suspendCancellableCoroutine { continuation ->
+        core.afterNativeCalls { continuation.resume(Unit) }
+    }
+}
+
+/** A script reply can arrive before an earlier call from JavaScript reaches the dispatcher. */
+internal val JsContext.hasAsyncNativeCallbacks: Boolean get() = core.hasAsyncNativeCallbacks
 
 // Local engines drain Promise jobs when returning from the outermost JavaScript call.
 internal fun JsEngineContext.invokeAfterNativeCalls(

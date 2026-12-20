@@ -84,7 +84,7 @@ class JsWebViewContext internal constructor(
 
     constructor() : this(createAdapter = ::createJsWebView)
 
-    override val core = JsContextCore(this)
+    override val core = JsContextCore(this, hasAsyncNativeCallbacks = true)
     override var getPlainValueOf: JsScope.(value: JsValue, state: JsPlainValueState) -> Any? = { value, state ->
         toBasicPlainValue(value, state)
     }

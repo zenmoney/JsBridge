@@ -428,6 +428,7 @@ internal inline fun <T> JsContext.runIfOpen(block: () -> T): T? {
 
 internal class JsContextCore(
     private val context: JsContext,
+    val hasAsyncNativeCallbacks: Boolean = false,
     val nativeExceptions: JsNativeExceptionState? = null,
 ) {
     private companion object {

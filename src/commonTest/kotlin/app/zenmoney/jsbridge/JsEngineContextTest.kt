@@ -1,5 +1,6 @@
 package app.zenmoney.jsbridge
 
+import app.zenmoney.jsbridge.eventloop.eventLoopScript
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.DelicateCoroutinesApi
@@ -58,6 +59,27 @@ class JsEngineContextTest : JsContextTest() {
             }
             assertEquals(42, result)
             assertEquals(1, eval("reads").int)
+        }
+    }
+
+    @Test
+    fun asyncNotificationsCanBePostedWithoutReturningAPromise() {
+        val events = mutableListOf<String>()
+        jsScoped(context) {
+            val api =
+                evalBlockScoped(
+                    eventLoopScript(JsEventLoopPolicies(), asyncNotifications = true),
+                    "nativeTimerEvent" to
+                        JsFunction {
+                            events.add(it[0].string)
+                            JsUndefined()
+                        },
+                ) as JsFunction
+            val id = eval("globalThis.called = false; setTimeout(() => called = true, 1)")
+            eval("setImmediate(() => {})")
+            assertEquals(listOf("schedule", "queued"), events)
+            (api["tick"] as JsFunction)(id)
+            assertTrue(eval("called").boolean)
         }
     }
 
