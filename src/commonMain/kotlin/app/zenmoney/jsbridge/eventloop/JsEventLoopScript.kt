@@ -210,8 +210,12 @@ internal fun eventLoopScript(
                 ignoreRejection(listener("observe", stateRevision, observedCallbackCount));
             } catch (_) {}
         }
-        function createObserver (callbackKey = false, coerceTimerId = false) {
+        function createObserver (callbackKey = false, timerFunctions = null) {
             const scheduled = new Map();
+            let objectIds;
+            let numericIds = false;
+            let wideIdClears;
+            const registeringIntervals = [];
             let running = 0;
             let previousCount = 0;
             function changed() {
@@ -221,21 +225,64 @@ internal fun eventLoopScript(
                 previousCount = count;
                 changeObservedCallbackCount(delta);
             }
+            function scheduleOriginal(original, receiver, args) {
+                const id = Reflect.apply(original, receiver, args);
+                // Remember opaque handles even for string handlers and repeated clears,
+                // without keeping the handles alive or disabling numeric ID matching.
+                if (timerFunctions) {
+                    if (typeof id === 'number') {
+                        numericIds = true;
+                        if (id !== (id | 0)) {
+                            // A custom timeout need not replace the browser's interval API.
+                            if (!wideIdClears) wideIdClears = new Set();
+                            if (original === timerFunctions[0]) wideIdClears.add(timerFunctions[2]);
+                            if (original === timerFunctions[1]) wideIdClears.add(timerFunctions[3]);
+                        }
+                    } else if ((typeof id === 'object' && id !== null) || typeof id === 'function') {
+                        if (!objectIds) objectIds = new WeakSet();
+                        objectIds.add(id);
+                    }
+                }
+                return id;
+            }
+            function normalizeTimerId(original, args) {
+                const id = args[0];
+                if (scheduled.has(id) || (objectIds && objectIds.has(id))) return;
+                if (typeof id === 'symbol' || typeof id === 'bigint') return;
+                // Preserve repeated clears of a wide handle. An interval executing during
+                // registration may also be clearing an opaque handle we haven't seen yet.
+                if (typeof id === 'number' && wideIdClears && wideIdClears.has(original)) return;
+                if (registeringIntervals.length && typeof id !== 'string') return;
+                // Apply Web IDL conversion once unless the scheduler owns this exact ID.
+                const number = +id;
+                const key = scheduled.has(number) ? number : number | 0;
+                if (typeof id !== 'string' || scheduled.has(key)) args[0] = key;
+            }
             const observer = {
                 schedule(original, repeat, receiver, args) {
                     const callback = args[0];
                     // Preserve string/TrustedScript handling and CSP checks in the original API.
-                    if (isDisposed || typeof callback !== 'function') return original.apply(receiver, args);
+                    if (isDisposed) return Reflect.apply(original, receiver, args);
+                    if (typeof callback !== 'function') return scheduleOriginal(original, receiver, args);
                     let id;
                     let finished = false;
+                    let registeringInterval = repeat;
+                    let cleared;
                     const wrapped = function () {
-                        if (isDisposed) return callback.apply(this, arguments);
+                        'use strict';
+                        if (isDisposed) return Reflect.apply(callback, this, arguments);
+                        // A custom interval can run and clear itself before returning its ID.
+                        if (registeringInterval) {
+                            if (!cleared) cleared = new Set();
+                            registeringIntervals.push(cleared);
+                        }
                         running++;
                         changed();
                         try {
-                            return callback.apply(this, arguments);
+                            return Reflect.apply(callback, this, arguments);
                         } finally {
-                            finished = true;
+                            if (registeringInterval) registeringIntervals.pop();
+                            finished = !repeat;
                             running--;
                             const key = callbackKey ? wrapped : id;
                             if (!repeat && scheduled.get(key) === wrapped) scheduled.delete(key);
@@ -243,23 +290,39 @@ internal fun eventLoopScript(
                         }
                     };
                     args[0] = wrapped;
-                    id = original.apply(receiver, args);
+                    id = scheduleOriginal(original, receiver, args);
+                    registeringInterval = false;
+                    if (cleared) {
+                        finished = cleared.has(id);
+                        cleared = undefined;
+                    }
                     // Coercion can dispose the attachment, and a custom scheduler can call back
                     // synchronously. Neither case should leave a phantom pending callback.
-                    if (!isDisposed && (repeat || !finished)) {
+                    if (!isDisposed && !finished) {
                         scheduled.set(callbackKey ? wrapped : id, wrapped);
                         changed();
                     }
                     return id;
                 },
                 clear(original, receiver, args) {
-                    if (isDisposed) return original.apply(receiver, args);
-                    // Browser timers use Web IDL long conversion, exactly once. Immediate handles
-                    // belong to their scheduler and may be opaque objects: never coerce them.
-                    const id = coerceTimerId ? (+args[0]) | 0 : args[0];
-                    args[0] = id;
-                    const result = original.apply(receiver, args);
-                    if (scheduled.delete(id)) changed();
+                    if (isDisposed) return Reflect.apply(original, receiver, args);
+                    // Even the first browser ID conversion can register the timer being cleared.
+                    if (timerFunctions && (numericIds || !objectIds)) normalizeTimerId(original, args);
+                    const id = args[0];
+                    const callback = scheduled.get(id);
+                    // A cross-clear also identifies a function that accepts wide IDs.
+                    if (callback && wideIdClears && typeof id === 'number' && id !== (id | 0)) wideIdClears.add(original);
+                    const result = Reflect.apply(original, receiver, args);
+                    for (const cleared of registeringIntervals) {
+                        // The return value will tell us whether the ID was a string or a number.
+                        cleared.add(id);
+                        if (typeof id === 'string') cleared.add(+id);
+                    }
+                    // The original clear function can reenter the wrapper and reuse this ID.
+                    if (callback && scheduled.get(id) === callback) {
+                        scheduled.delete(id);
+                        changed();
+                    }
                     return result;
                 },
                 dispose() { scheduled.clear(); },
@@ -321,7 +384,7 @@ internal fun eventLoopScript(
                 '${policies.timers.ifMissing}');
             if (timers.action === 'OBSERVE') {
                 const originals = timers.originals;
-                const observer = createObserver(false, true);
+                const observer = createObserver(false, originals);
                 installProperty(globalThis, 'setTimeout', function setTimeout(callback, delay) {
                     'use strict'; return observer.schedule(originals[0], false, this, arguments);
                 }, true);

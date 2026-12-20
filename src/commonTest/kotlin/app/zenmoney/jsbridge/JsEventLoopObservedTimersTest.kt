@@ -172,6 +172,205 @@ class JsEventLoopObservedTimersTest {
         }
 
     @Test
+    fun firstClearCanRegisterItsOwnTimerDuringIdConversion() =
+        runTest {
+            withObservedBrowserTimers { context, loop ->
+                context.evalBrowser(
+                    """
+                    globalThis.conversions = 0;
+                    clearTimeout({ valueOf() { conversions++; return setTimeout(() => {}, 1); } });
+                    """.trimIndent(),
+                )
+                assertEquals(1, context.browserInt("conversions"))
+                assertEquals(0, context.browserInt("__browser.pendingCount"))
+                withTimeout(1_000) { loop.runAndComplete() }
+            }
+        }
+
+    @Test
+    fun zeroBasedTimerIdsCanBeClearedByString() =
+        runTest {
+            withObservedBrowserTimers { context, loop ->
+                context.evalBrowser(
+                    """
+                    __browser.reuseNextId(0);
+                    clearTimeout(String(setTimeout(() => {}, 1)));
+                    clearInterval(String(setInterval(() => {}, 1)));
+                    """.trimIndent(),
+                )
+                assertEquals(0, context.browserInt("__browser.pendingCount"))
+                withTimeout(1_000) { loop.runAndComplete() }
+            }
+        }
+
+    @Test
+    fun observeDoesNotTruncateLargeNumericHandlesToBrowserIds() =
+        runTest {
+            withObservedBrowserTimers(
+                beforeAttachment =
+                    """
+                    globalThis.scheduled = new Map();
+                    const ids = [1, 4294967297];
+                    const schedule = callback => {
+                        const id = ids.shift();
+                        scheduled.set(id, callback);
+                        return id;
+                    };
+                    globalThis.setTimeout = callback => schedule(callback);
+                    globalThis.setInterval = callback => schedule(callback);
+                    globalThis.clearTimeout = id => scheduled.delete(id);
+                    globalThis.clearInterval = id => scheduled.delete(id);
+                    """.trimIndent(),
+            ) { context, loop ->
+                context.evalBrowser(
+                    """
+                    globalThis.small = setTimeout(() => {}, 1);
+                    const large = setInterval(() => {}, 2);
+                    clearTimeout(large);
+                    clearTimeout(large);
+                    """.trimIndent(),
+                )
+                assertTrue(context.browserBoolean("scheduled.size === 1 && scheduled.has(small)"))
+                context.evalBrowser("clearInterval(small)")
+                assertEquals(0, context.browserInt("scheduled.size"))
+                withTimeout(1_000) { loop.run() }
+            }
+        }
+
+    @Test
+    fun wideTimeoutHandleDoesNotDisableBrowserIntervalIdConversion() =
+        runTest {
+            withObservedBrowserTimers(beforeAttachment = "globalThis.setTimeout = () => 4294967297") { context, loop ->
+                context.evalBrowser(
+                    """
+                    setTimeout('void 0', 2);
+                    globalThis.conversions = 0;
+                    const id = setInterval(() => {}, 1);
+                    clearInterval({ valueOf() { conversions++; return id + 4294967296; } });
+                    clearInterval(setInterval(() => {}, 1) + 4294967296);
+                    """.trimIndent(),
+                )
+                assertEquals(1, context.browserInt("conversions"))
+                assertEquals(0, context.browserInt("__browser.pendingCount"))
+                withTimeout(1_000) { loop.run() }
+            }
+        }
+
+    @Test
+    fun opaqueTimerHandleFromAStringHandlerPreservesNumericIntervalIds() =
+        runTest {
+            withObservedBrowserTimers(
+                beforeAttachment =
+                    """
+                    globalThis.scheduled = new Map();
+                    globalThis.setTimeout = callback => {
+                        const id = typeof callback === 'function' ? 1 : Symbol('string timer');
+                        scheduled.set(id, callback);
+                        return id;
+                    };
+                    globalThis.clearTimeout = id => scheduled.delete(id);
+                    """.trimIndent(),
+            ) { context, loop ->
+                context.evalBrowser(
+                    """
+                    const observed = setTimeout(() => {}, 1);
+                    clearTimeout(setTimeout('void 0', 2));
+                    clearInterval(String(setInterval(() => {}, 1)));
+                    clearTimeout(observed);
+                    """.trimIndent(),
+                )
+                assertEquals(0, context.browserInt("scheduled.size"))
+                assertEquals(0, context.browserInt("__browser.pendingCount"))
+                withTimeout(1_000) { loop.run() }
+            }
+        }
+
+    @Test
+    fun observeDoesNotChangeTheSchedulersOpaqueTimerHandle() =
+        runTest {
+            withObservedBrowserTimers(
+                beforeAttachment =
+                    """
+                    globalThis.scheduled = new Map();
+                    globalThis.setInterval = globalThis.setTimeout = callback => {
+                        const token = { valueOf() { throw new Error('Unexpected conversion'); } };
+                        scheduled.set(token, callback);
+                        return token;
+                    };
+                    globalThis.clearInterval = globalThis.clearTimeout = token => scheduled.delete(token);
+                    globalThis.oldTimer = setTimeout(() => {}, 1);
+                    """.trimIndent(),
+            ) { context, loop ->
+                context.evalBrowser(
+                    """
+                    const first = setInterval(() => {}, 1);
+                    const second = setTimeout(() => {}, 2);
+                    clearTimeout(oldTimer);
+                    clearTimeout(first);
+                    clearTimeout(first);
+                    clearInterval(second);
+                    """.trimIndent(),
+                )
+                assertEquals(0, context.browserInt("scheduled.size"))
+                withTimeout(1_000) { loop.run() }
+            }
+        }
+
+    @Test
+    fun observedCallbackPreservesAnUndefinedReceiverAndOwnApplyProperty() =
+        runTest {
+            withObservedBrowserTimers(beforeAttachment = "globalThis.setTimeout = callback => { callback(); return 1; }") { context, loop ->
+                context.evalBrowser(
+                    """
+                    function callback() { 'use strict'; globalThis.called = this === undefined; }
+                    callback.apply = null;
+                    setTimeout(callback, 1);
+                    """.trimIndent(),
+                )
+                assertTrue(context.browserBoolean("called"))
+                withTimeout(1_000) { loop.run() }
+            }
+        }
+
+    @Test
+    fun intervalCanClearItselfBeforeTheSchedulerReturnsItsId() =
+        runTest {
+            withObservedBrowserTimers(
+                beforeAttachment =
+                    """
+                    const schedule = setInterval;
+                    globalThis.setInterval = callback => {
+                        const id = schedule(callback, 1);
+                        callback(id);
+                        return id;
+                    };
+                    """.trimIndent(),
+            ) { context, loop ->
+                context.evalBrowser("setInterval(id => clearInterval('0' + id), 1)")
+                assertEquals(0, context.browserInt("__browser.pendingCount"))
+                withTimeout(1_000) { loop.run() }
+
+                context.evalBrowser(
+                    """
+                    globalThis.live = setInterval(() => clearInterval(-1), 1);
+                    setInterval(outer => {
+                        setInterval(inner => {
+                            clearTimeout(String(outer));
+                            clearInterval(inner);
+                        }, 1);
+                    }, 1);
+                    """.trimIndent(),
+                )
+                assertEquals(1, context.browserInt("__browser.pendingCount"))
+                val running = async { loop.run() }
+                testScheduler.runCurrent()
+                assertFalse(running.isCompleted)
+                context.evalBrowser("clearTimeout(live)")
+                withTimeout(1_000) { running.await() }
+            }
+        }
+
+    @Test
     fun timerSnapshotPreservesALaterWakeupFromALocalMicrotask() =
         runTest {
             JsEngineContext().use { context ->
@@ -222,6 +421,30 @@ class JsEventLoopObservedTimersTest {
                 assertTrue(context.browserBoolean("callbackThisWasWindow"))
                 assertTrue(context.browserBoolean("callbackArgumentsWerePreserved"))
                 assertTrue(context.browserBoolean("sameErrorWasThrown"))
+            }
+        }
+
+    @Test
+    fun clearingAnObservedTimerKeepsTheReplacementCreatedByTheScheduler() =
+        runTest {
+            withObservedBrowserTimers(
+                beforeAttachment =
+                    """
+                    const clear = clearTimeout;
+                    globalThis.clearTimeout = function(id) {
+                        clear(id);
+                        __browser.reuseNextId(id);
+                        globalThis.replacement = setTimeout(() => {}, 1);
+                    };
+                    """.trimIndent(),
+            ) { context, loop ->
+                context.evalBrowser("globalThis.first = setInterval(() => {}, 1); clearTimeout(first)")
+                assertTrue(context.browserBoolean("first === replacement"))
+                val running = async { loop.run() }
+                testScheduler.runCurrent()
+                assertFalse(running.isCompleted)
+                context.evalBrowser("__browser.fire(replacement)")
+                withTimeout(1_000) { running.await() }
             }
         }
 
