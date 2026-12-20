@@ -29,9 +29,8 @@ internal class JsBooleanImpl(
 internal class JsBooleanObjectImpl(
     context: JsContext,
     v8Value: V8Object,
+    private val value: Boolean = v8Value.toString() == "true",
 ) : JsObjectImpl(context, v8Value),
     JsBooleanObject {
-    private val value: Boolean = v8Value.toString() == "true"
-
     override fun toBoolean(): Boolean = value
 }

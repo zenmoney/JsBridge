@@ -41,6 +41,7 @@ internal fun JsValue.isSingleton(): Boolean {
 
 /**
  * Creates an independently owned wrapper in [scope] without changing [value]'s ownership.
+ * The alias preserves the original wrapper type without inspecting the value in JavaScript again.
  * Both must belong to the same context. Context singletons are returned unchanged.
  */
 @Suppress("FunctionName")

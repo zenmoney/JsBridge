@@ -15,10 +15,9 @@ fun JsDate(date: NSDate): JsDate = JsDate(scope.context, (date.timeIntervalSince
 internal class JsDateImpl(
     context: JsContext,
     jsValue: JSValue,
+    private val millis: Long = (jsValue.toDate()!!.timeIntervalSince1970 * 1000.0).roundToLong(),
 ) : JsObjectImpl(context, jsValue),
     JsDate {
-    private val millis = (jsValue.toDate()!!.timeIntervalSince1970 * 1000.0).roundToLong()
-
     override fun hashCode(): Int = toMillis().toInt()
 
     override fun equals(other: Any?): Boolean = other is JsDate && context === other.context && toMillis() == other.toMillis()

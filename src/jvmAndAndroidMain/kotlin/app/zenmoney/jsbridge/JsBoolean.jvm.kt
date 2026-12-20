@@ -30,13 +30,8 @@ internal class JsBooleanImpl(
 internal class JsBooleanObjectImpl(
     context: JsContext,
     v8Value: V8ValueBooleanObject,
+    private val value: Boolean = v8Value.valueOf().use { it.value },
 ) : JsObjectImpl(context, v8Value),
     JsBooleanObject {
-    private val value: Boolean =
-        run {
-            val v8PrimitiveValue = v8Value.valueOf()
-            v8PrimitiveValue.value.also { v8PrimitiveValue.closeQuietly() }
-        }
-
     override fun toBoolean(): Boolean = value
 }

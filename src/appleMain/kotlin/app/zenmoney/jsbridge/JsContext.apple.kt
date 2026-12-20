@@ -483,8 +483,25 @@ actual class JsEngineContext :
 
     actual override fun <T : JsValue> createValueAlias(value: T): T =
         withNativeCall {
+            require(value.context === this) { "Value belongs to another JsContext" }
+            if (value.isSingleton()) return@withNativeCall value
+            val handle = (value as JsValueImpl).jsValue
             @Suppress("UNCHECKED_CAST")
-            createValue((value as JsValueImpl).jsValue) as T
+            when (value) {
+                is JsArray -> JsArrayImpl(this, handle)
+                is JsFunction -> JsFunctionImpl(this, handle)
+                is JsUint8Array -> JsUint8ArrayImpl(this, handle)
+                is JsPromise -> JsPromiseImpl(this, handle)
+                is JsDate -> JsDateImpl(this, handle, value.toMillis())
+                is JsBooleanObject -> JsBooleanObjectImpl(this, handle, value.toBoolean())
+                is JsNumberObject -> JsNumberObjectImpl(this, handle)
+                is JsStringObject -> JsStringObjectImpl(this, handle)
+                is JsObject -> JsObjectImpl(this, handle)
+                is JsBoolean -> JsBooleanImpl(this, handle)
+                is JsNumber -> JsNumberImpl(this, handle)
+                is JsString -> JsStringImpl(this, handle)
+                else -> error("Unexpected JsValue type")
+            }.also { registerValue(it) } as T
         }
 
     internal fun registerValue(value: JsValue) {

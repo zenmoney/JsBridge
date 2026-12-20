@@ -28,10 +28,9 @@ internal class JsNumberImpl(
 
 internal class JsNumberObjectImpl(
     context: JsContext,
-    value: V8Object,
-) : JsObjectImpl(context, value),
+    v8Value: V8Object,
+    private val value: Double = v8Value.toString().toDouble(),
+) : JsObjectImpl(context, v8Value),
     JsNumberObject {
-    private val value: Double = value.toString().toDouble()
-
     override fun toNumber(): Number = value
 }

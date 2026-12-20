@@ -468,9 +468,33 @@ actual class JsEngineContext :
 
     actual override fun <T : JsValue> createValueAlias(value: T): T =
         withNativeCall {
+            require(value.context === this) { "Value belongs to another JsContext" }
+            if (value.isSingleton()) return@withNativeCall value
+            val alias =
+                if (value is JsObjectImpl) {
+                    createNativeValue(value.v8Object.toClone<V8ValueObject>(), wrap = { wrapAlias(value, it) })
+                } else {
+                    // Javet represents Date as a primitive V8ValueZonedDateTime.
+                    createValue((value as JsValueImpl).v8Value.toClone())
+                }
             @Suppress("UNCHECKED_CAST")
-            createValue((value as JsValueImpl).v8Value.toClone()) as T
+            alias as T
         }
+
+    private fun wrapAlias(
+        source: JsObjectImpl,
+        handle: V8ValueObject,
+    ): JsObject =
+        when (source) {
+            is JsArray -> JsArrayImpl(this, handle as V8ValueArray)
+            is JsFunction -> JsFunctionImpl(this, handle)
+            is JsUint8Array -> JsUint8ArrayImpl(this, handle as V8ValueTypedArray)
+            is JsPromise -> JsPromiseImpl(this, handle)
+            is JsBooleanObject -> JsBooleanObjectImpl(this, handle as V8ValueBooleanObject, source.toBoolean())
+            is JsNumberObject -> JsNumberObjectImpl(this, handle, source.toNumber())
+            is JsStringObject -> JsStringObjectImpl(this, handle as V8ValueStringObject)
+            else -> JsObjectImpl(this, handle)
+        }.also { registerValue(it) }
 
     internal fun registerValue(value: JsValue) {
         core.addValue(value)

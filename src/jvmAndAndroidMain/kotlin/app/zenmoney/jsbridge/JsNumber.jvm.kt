@@ -3,6 +3,7 @@ package app.zenmoney.jsbridge
 import com.caoccao.javet.values.primitive.V8ValueNumber
 import com.caoccao.javet.values.reference.V8ValueDoubleObject
 import com.caoccao.javet.values.reference.V8ValueIntegerObject
+import com.caoccao.javet.values.reference.V8ValueObject
 
 actual sealed interface JsNumber : JsValue {
     actual fun toNumber(): Number
@@ -28,24 +29,21 @@ internal class JsNumberImpl(
     override fun toNumber(): Number = ((v8Value as V8ValueNumber<*>).value as Number).toDouble()
 }
 
-internal class JsNumberObjectImpl :
-    JsObjectImpl,
+internal class JsNumberObjectImpl(
+    context: JsContext,
+    v8Value: V8ValueObject,
+    private val value: Number,
+) : JsObjectImpl(context, v8Value),
     JsNumberObject {
-    private val value: Number
-
     constructor(
         context: JsContext,
         v8Value: V8ValueIntegerObject,
-    ) : super(context, v8Value) {
-        value = v8Value.valueOf().use { it.asDouble() }
-    }
+    ) : this(context, v8Value, v8Value.valueOf().use { it.asDouble() })
 
     constructor(
         context: JsContext,
         v8Value: V8ValueDoubleObject,
-    ) : super(context, v8Value) {
-        value = v8Value.valueOf().use { it.asDouble() }
-    }
+    ) : this(context, v8Value, v8Value.valueOf().use { it.asDouble() })
 
     override fun toNumber(): Number = value
 }

@@ -784,6 +784,7 @@ abstract class JsContextTest {
 
         values.forEach { value ->
             val alias = context.createValueAlias(value)
+            assertEquals(value::class, alias::class)
             assertEquals(value, alias)
             assertEquals(alias, value)
             assertEquals(value.hashCode(), alias.hashCode())
