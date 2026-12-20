@@ -1,7 +1,69 @@
+@file:OptIn(kotlin.concurrent.atomics.ExperimentalAtomicApi::class)
+
 package app.zenmoney.jsbridge
+
+import kotlinx.coroutines.DisposableHandle
+import kotlin.concurrent.atomics.AtomicBoolean
 
 /** Check the context before and after the call. Drain deferred actions on return from the outermost call. */
 internal inline fun <T> JsContext.withNativeCall(block: () -> T): T = core.withNativeCall(block)
+
+// Local engines drain Promise jobs when returning from the outermost JavaScript call.
+internal fun JsEngineContext.invokeAfterNativeCalls(
+    function: JsFunction?,
+    args: List<JsValue>,
+    onResult: ((Result<JsValue?>) -> Unit)?,
+): DisposableHandle? {
+    core.checkOpen()
+    require(function != null || (onResult != null && args.isEmpty()))
+    require(function == null || function.context === this) { "Function belongs to another JsContext" }
+    require(args.all { it.context === this }) { "Argument belongs to another JsContext" }
+    if (!core.shouldDeferNativeAction) {
+        invokeAndReportResult(function, args, onResult)
+        return null
+    }
+
+    // The caller's scope may close before the outermost script returns.
+    val retained = JsScope(this)
+    val isDisposed = AtomicBoolean(false)
+    try {
+        val target = retained.run { function?.let { JsValueAlias(it) } }
+        val arguments = retained.run { args.map { JsValueAlias(it) } }
+        core.afterNativeCalls {
+            retained.use {
+                if (isDisposed.load() || isClosed) return@afterNativeCalls
+                invokeAndReportResult(target, arguments) { result ->
+                    // The function itself can dispose the registration.
+                    if (!isDisposed.load()) onResult?.invoke(result)
+                }
+            }
+        }
+    } catch (error: Throwable) {
+        retained.close()
+        throw error
+    }
+    return DisposableHandle { isDisposed.store(true) }
+}
+
+private fun JsEngineContext.invokeAndReportResult(
+    function: JsFunction?,
+    args: List<JsValue>,
+    onResult: ((Result<JsValue?>) -> Unit)?,
+) {
+    if (function == null) {
+        onResult?.invoke(Result.success(null))
+        return
+    }
+    jsScoped(this) {
+        val result =
+            try {
+                Result.success(function(args))
+            } catch (error: JsException) {
+                Result.failure(error)
+            }
+        onResult?.invoke(result)
+    }
+}
 
 internal val JsEngineContext.nativeExceptions: JsNativeExceptionState
     get() = checkNotNull(core.nativeExceptions)

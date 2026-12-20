@@ -3,6 +3,7 @@ package app.zenmoney.jsbridge
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
@@ -20,6 +21,45 @@ import kotlin.test.assertTrue
 
 class JsEngineContextTest : JsContextTest() {
     override fun createContext(): JsContext = JsContext()
+
+    @Test
+    fun deferredCallKeepsArgumentsAliveAfterTheNativeCallbackReturns() {
+        var result: String? = null
+        jsScoped(context) {
+            context.globalThis["defer"] =
+                JsFunction { args ->
+                    context.invokeAfterPendingTasks(args.first() as JsFunction, args.drop(1)) {
+                        result = it.getOrThrow()!!.string
+                    }
+                    assertEquals(null, result)
+                    JsUndefined()
+                }
+            eval("defer((o, n, s, d) => (o.value + n + d.getTime()) + s, {value: 20}, 20, '!', new Date(2))")
+        }
+        assertEquals("42!", result)
+    }
+
+    @Test
+    fun retainingDeferredArgumentsDoesNotReadThenAgain() {
+        var result: Int? = null
+        jsScoped(context) {
+            val read = eval("o => o.value") as JsFunction
+            val argument =
+                eval(
+                    """
+                    globalThis.reads = 0;
+                    ({ value: 42, get then() { if (++reads > 1) throw Error('repeated then read'); } })
+                    """.trimIndent(),
+                )
+            context.withNativeCall {
+                context.invokeAfterPendingTasks(read, listOf(argument)) { result = it.getOrThrow()!!.int }
+                argument.close()
+                assertEquals(null, result)
+            }
+            assertEquals(42, result)
+            assertEquals(1, eval("reads").int)
+        }
+    }
 
     @Test
     fun scriptAndFunctionDrainPromiseJobsBeforeReturning() {
@@ -201,6 +241,86 @@ class JsEngineContextTest : JsContextTest() {
     }
 
     @Test
+    fun failedDeferredCallbackReportsItsErrorAfterDrainingTheQueue() {
+        var completed = false
+        val failure = IllegalStateException("callback failed")
+        context.globalThis["queue"] =
+            JsFunction(context) {
+                context.invokeAfterPendingTasks { throw failure }
+                context.invokeAfterPendingTasks { completed = true }
+                JsUndefined()
+            }
+        val error = assertFailsWith<IllegalStateException> { context.evaluateScript("queue()").close() }
+        assertSame(failure, error)
+        assertTrue(completed)
+        assertEquals(42, context.evaluateScript("42").use { it.int })
+    }
+
+    @Test
+    fun pendingCallsKeepTheirFunctionsAndRunInOrderAfterTheOutermostCall() {
+        val events = mutableListOf<String>()
+        context.globalThis["enqueue"] =
+            JsFunction(context) {
+                val read = eval("() => globalThis.value") as JsFunction
+                context.invokeAfterPendingTasks(read) { events.add(it.getOrThrow()!!.string) }
+                checkNotNull(context.invokeAfterPendingTasks { events.add("cancelled") }).dispose()
+                lateinit var running: DisposableHandle
+                val cancelDuringCall =
+                    JsFunction {
+                        running.dispose()
+                        context.invokeAfterPendingTasks { events.add("reentrant") }
+                        JsUndefined()
+                    }
+                running = checkNotNull(context.invokeAfterPendingTasks(cancelDuringCall) { events.add("late") })
+                context.invokeAfterPendingTasks { events.add("last") }
+                JsUndefined()
+            }
+        context.globalThis["nested"] =
+            JsFunction(context) {
+                eval("enqueue()")
+                events.add("inner")
+                JsUndefined()
+            }
+        context.evaluateScript("nested(); Promise.resolve().then(() => globalThis.value = 'ready')").close()
+        assertEquals(listOf("inner", "ready", "last", "reentrant"), events)
+    }
+
+    @Test
+    fun immediateAndDeferredCallsReportTheSameResults() {
+        val fail = context.evaluateScript("() => { throw new Error('boom') }") as JsFunction
+        val badGetter = context.evaluateScript("() => { throw { get message() { throw 1 } } }") as JsFunction
+        val readNull = context.evaluateScript("() => null") as JsFunction
+        val results = mutableListOf<String>()
+
+        fun checkCalls() {
+            context.invokeAfterPendingTasks {
+                assertEquals(null, it.getOrThrow())
+                results.add("barrier")
+            }
+            context.invokeAfterPendingTasks(readNull) {
+                assertIs<JsNull>(it.getOrThrow())
+                results.add("null")
+            }
+            context.invokeAfterPendingTasks(fail) { results.add(assertIs<JsException>(it.exceptionOrNull()).message.orEmpty()) }
+            context.invokeAfterPendingTasks(fail)
+            context.invokeAfterPendingTasks(badGetter) {
+                assertIs<JsException>(it.exceptionOrNull())
+                results.add("bad getter")
+            }
+            context.invokeAfterPendingTasks(badGetter)
+        }
+        checkCalls()
+        context.globalThis["enqueue"] =
+            JsFunction(context) {
+                checkCalls()
+                JsUndefined()
+            }
+        context.evaluateScript("enqueue()").close()
+        val expected = listOf("barrier", "null", "boom", "bad getter")
+        assertEquals(expected + expected, results)
+    }
+
+    @Test
     fun closingAnEngineInACallbackDoesNotReadTheReleasedResult() {
         JsEngineContext().use { engine ->
             engine.globalThis["closeEngine"] =
@@ -212,6 +332,19 @@ class JsEngineContextTest : JsContextTest() {
             val failure = assertFailsWith<JsContextClosedException> { engine.evaluateScript("closeEngine()").close() }
             assertEquals(engine.id, failure.contextId)
         }
+    }
+
+    @Test
+    fun closingDuringNativeCallSuppressesPendingCallsAndCompletesCleanup() {
+        var called = false
+        assertFailsWith<JsContextClosedException> {
+            context.withNativeCall {
+                context.invokeAfterPendingTasks { called = true }
+                context.close()
+            }
+        }
+        assertTrue(context.closeAsync().isCompleted)
+        assertFalse(called)
     }
 
     @Test

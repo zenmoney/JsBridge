@@ -394,20 +394,7 @@ class JsWebViewTimerObservationProtocolTest {
             withTimerWebView(policies = null) { context, eventLoop, webView ->
                 context.evaluateScript(jsCaptureTimerMaps).close()
                 eventLoop.attachTo(context)
-                context
-                    .evaluateScript(
-                        """
-                        globalThis.Map = __originalMap;
-                        globalThis.handledRejections = 0;
-                        const originalCatch = Promise.prototype.catch;
-                        Promise.prototype.catch = function (handler) {
-                            return originalCatch.call(this, function (error) {
-                                if (error === 'test rejection') handledRejections++;
-                                return handler(error);
-                            });
-                        };
-                        """.trimIndent(),
-                    ).close()
+                context.evaluateScript(jsBoundTimerScheduling).close()
                 webView.delayTimerNotifications = true
                 context.evaluateScript("globalThis.timer = setTimeout(() => {}, 100)").close()
                 context
@@ -421,7 +408,7 @@ class JsWebViewTimerObservationProtocolTest {
                 webView.flushTimerNotifications()
                 withTimeout(1_000) { eventLoop.run() }
                 assertEquals(0, context.evaluateScript("registry.size").use { it.int })
-                assertEquals(1, context.evaluateScript("handledRejections").use { it.int })
+                assertEquals("", context.evaluateScript("__unhandledReasons.join(';')").use { it.string })
 
                 webView.delayTimerNotifications = true
                 context.evaluateScript("clearTimeout(setTimeout(() => {}, 100))").close()
@@ -432,7 +419,7 @@ class JsWebViewTimerObservationProtocolTest {
                     .forEach(webView::rejectNotification)
                 webView.flushTimerNotifications()
                 withTimeout(1_000) { eventLoop.run() }
-                assertEquals(3, context.evaluateScript("handledRejections").use { it.int })
+                assertEquals("", context.evaluateScript("__unhandledReasons.join(';')").use { it.string })
             }
         }
 

@@ -11,6 +11,22 @@ class JsNativeValueOwnershipJvmTest : JsV8ContextCloseTest() {
     override fun isRuntimeClosed(context: JsEngineContext): Boolean = context.v8Runtime.isClosed
 
     @Test
+    fun deferredFailureReleasesTheUnpublishedResult() {
+        JsEngineContext().use { context ->
+            context.globalThis["queue"] =
+                JsFunction(context) {
+                    context.invokeAfterPendingTasks { error("callback failed") }
+                    JsUndefined()
+                }
+            val baseline = context.v8Runtime.referenceCount
+            repeat(25) {
+                assertFailsWith<IllegalStateException> { context.evaluateScript("queue(); ({})").close() }
+            }
+            assertEquals(baseline, context.v8Runtime.referenceCount)
+        }
+    }
+
+    @Test
     fun releasesNativeHandlesWhenThenIsACallableProxy() {
         JsEngineContext().use { context ->
             val baseline = context.v8Runtime.referenceCount

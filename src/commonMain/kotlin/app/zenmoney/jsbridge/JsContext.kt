@@ -37,6 +37,25 @@ expect sealed class JsContext(
         thiz: JsValue,
     ): JsValue
 
+    /**
+     * Run [function] after previously submitted scripts and their microtasks. Without a function,
+     * only signal completion. Supply [function], [onResult], or both. The caller may
+     * release [function] and its [args] as soon as this method returns.
+     * A nested call waits for the outermost script and its microtasks to finish.
+     * The context must process its jobs independently of this check.
+     *
+     * Queued implementations deliver earlier JS-to-native calls before completing the check.
+     * [onResult] runs on the owning dispatcher, possibly inline. A successful result borrows
+     * the value for the callback, or contains null if no function was supplied. JS exceptions
+     * are failures. Without a callback, both the value and JS exceptions are discarded.
+     * Disposing the returned handle suppresses late callbacks, including queued ones.
+     */
+    internal abstract fun invokeAfterPendingTasks(
+        function: JsFunction? = null,
+        args: List<JsValue> = emptyList(),
+        onResult: ((Result<JsValue?>) -> Unit)? = null,
+    ): DisposableHandle?
+
     @Throws(JsException::class)
     internal abstract fun callFunctionAsConstructor(
         f: JsFunction,
@@ -131,6 +150,12 @@ expect class JsEngineContext : JsContext {
         thiz: JsValue,
     ): JsValue
 
+    override fun invokeAfterPendingTasks(
+        function: JsFunction?,
+        args: List<JsValue>,
+        onResult: ((Result<JsValue?>) -> Unit)?,
+    ): DisposableHandle?
+
     override fun callFunctionAsConstructor(
         f: JsFunction,
         args: List<JsValue>,
@@ -192,6 +217,8 @@ internal inline fun JsEngineContext.createPromise(
 
 @Suppress("FunctionName")
 fun JsContext(): JsEngineContext = JsEngineContext()
+
+internal const val JS_RUNTIME_BRIDGE = "globalThis[globalThis.Symbol.for('app.zenmoney.jsbridge')]"
 
 internal const val JS_NATIVE_PROMISE_GLOBAL_PROPERTY = "__appZenmoneyNativePromise"
 

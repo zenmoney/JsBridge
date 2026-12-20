@@ -6,7 +6,6 @@ import app.zenmoney.jsbridge.JsEventLoopPolicy.MissingApiAction.SKIP
 import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_ANDROID_INTERFACE
 import app.zenmoney.jsbridge.webview.JsWebViewEvaluationEvent
 import app.zenmoney.jsbridge.webview.JsWebViewMessage
-import app.zenmoney.jsbridge.webview.JsWebViewProtocolValue
 import app.zenmoney.jsbridge.webview.TestJsWebView
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.withTimeout
@@ -71,7 +70,12 @@ internal class TimerProtocolWebView(
     val nativeEvents = mutableListOf<String>()
     val functionResults = mutableListOf<String>()
     val propertyReads = mutableListOf<String>()
+    val schedulerRequests: Int get() = functionCalls + barriers + propertyReads.size
+    var barriers = 0
+        private set
     var functionCalls = 0
+        private set
+    var blockingFunctionCalls = 0
         private set
     var callbackReplies = 0
         private set
@@ -79,21 +83,40 @@ internal class TimerProtocolWebView(
         private set
     private val callRequests = mutableSetOf<String>()
 
+    fun holdReply(skip: Int = 0): () -> Unit {
+        var remaining = skip
+        return holdMessage { message -> RESULT.containsMatchIn(message) && remaining-- == 0 }
+    }
+
+    fun holdMessage(matches: (String) -> Boolean): () -> Unit {
+        val forward = onMessage
+        var held: String? = null
+        onMessage = { message ->
+            if (matches(message)) {
+                held = message
+                onMessage = forward
+            } else {
+                forward(message)
+            }
+        }
+        return { forward(checkNotNull(held)) }
+    }
+
     fun resetTraffic() {
         nativeEvents.clear()
         functionResults.clear()
         propertyReads.clear()
         functionCalls = 0
+        blockingFunctionCalls = 0
+        barriers = 0
         callbackReplies = 0
         callbackReplyAcknowledgements = 0
     }
 
     fun rejectNotification(message: String) {
-        val id = message.substringAfter(',').substringBefore(',').toInt()
-        backing
-            .evaluateScript(
-                JsWebViewMessage.FailNativeCallback(id, JsWebViewProtocolValue.String("test rejection")).toScript(),
-            ).close()
+        // Make the real native handler reject the request. The idle check must still
+        // account for its delivery, even though the JS promise will reject.
+        onMessage(message.replace("\"schedule\"", "\"invalid\"").replace("\"cancel\"", "\"invalid\""))
     }
 
     fun flushCallbackReplies() {
@@ -110,7 +133,10 @@ internal class TimerProtocolWebView(
     val delayedNotifications = mutableListOf<String>()
     private var timerListenerId: String? = null
     var failTickExtraction = false
+    var lastCallFailure: ((Throwable) -> Unit)? = null
+        private set
     var failNextEvaluation = false
+    var beforeRequest: (() -> Unit)? = null
     var onNextRequest: (((Throwable) -> Unit) -> Unit)? = null
     var failedEvaluations = 0
         private set
@@ -126,7 +152,7 @@ internal class TimerProtocolWebView(
         val callbackId = CALLBACK_ID.find(message)?.groupValues?.get(1)
         if (callbackId != null) EVENT.find(message)?.let { nativeEvents += it.groupValues[1] }
         if (delayTimerNotifications && callbackId != null) {
-            if (timerListenerId == null) timerListenerId = callbackId
+            if (timerListenerId == null && EVENT.containsMatchIn(message)) timerListenerId = callbackId
             if (callbackId == timerListenerId) {
                 delayedNotifications += message
                 return
@@ -142,9 +168,14 @@ internal class TimerProtocolWebView(
             ?.get(1)
             ?.let { propertyReads += it }
         if (CALLBACK_REPLY.containsMatchIn(script)) callbackReplies++
+        if (script.contains(".dispatch(${JsWebViewMessage.barrier.value},")) barriers++
         CALL.find(script)?.let {
             functionCalls++
-            callRequests += it.groupValues[1]
+            it.groups[1]?.let { id ->
+                // Dispatched checks append the inline-error flag after the arguments array.
+                if (script.endsWith("]],${id.value});")) blockingFunctionCalls++
+                callRequests += id.value
+            }
         }
         if (delayCallbackReplies && script.contains(".dispatch([\"+\",")) {
             delayedCallbackReplies += script
@@ -170,7 +201,9 @@ internal class TimerProtocolWebView(
         onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
         onFailure: (Throwable) -> Unit,
     ) {
+        if (CALL.containsMatchIn(script)) lastCallFailure = onFailure
         if (CALLBACK_REPLY.containsMatchIn(script)) callbackReplyAcknowledgements++
+        beforeRequest?.invoke()
         onNextRequest?.let {
             onNextRequest = null
             it(onFailure)
@@ -181,10 +214,10 @@ internal class TimerProtocolWebView(
 
     private companion object {
         val CALLBACK_REPLY = Regex("""\.dispatch\(\["[+-]",""")
-        val CALL = Regex("""\.dispatch\(\["c",\d+,.*],(\d+)\);$""")
+        val CALL = Regex("""\.dispatch\(\["c",\d+,.*](?:,(\d+))?\);$""")
         val RESULT = Regex("""^\["r",(\d+),(.+)]$""")
-        val EVENT = Regex(""",\["(schedule|cancel|queued|observe)"(?:,|\])""")
-        val CALLBACK_ID = Regex("""^\["f",\d+,(\d+),""")
+        val EVENT = Regex(""",\["(schedule|cancel|queued|drained|observe)"(?:,|\])""")
+        val CALLBACK_ID = Regex("""^\["[fFa]",\d+,(\d+),""")
         val TICK_EXTRACTION = Regex("""dispatch\(\["g",\d+,"tick"\]""")
         val PROPERTY_READ = Regex("""dispatch\(\["g",\d+,"([^"]+)"\]""")
     }

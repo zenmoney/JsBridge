@@ -432,6 +432,56 @@ class JsWebViewRuntimeTest {
     }
 
     @Test
+    fun postedCallDoesNotExportItsResultOrSendAReply() {
+        assertEquals(
+            "ok",
+            evaluateRuntime(
+                """
+                const bridge = $JS_WEB_VIEW_BRIDGE;
+                bridge.dispatch(["w", "(x => { globalThis.postedValue = x; return {}; })"], 1);
+                const handle = messages.pop()[2][1] % 4294967296;
+                const baseline = __diagnostics.objectByHandle.size;
+                bridge.dispatch(["c", handle, null, [42]]);
+                check(globalThis.postedValue === 42, "call must run with its arguments");
+                check(messages.length === 0, "posted calls have no reply");
+                check(__diagnostics.objectByHandle.size === baseline, "unused result must not retain an object");
+                return "ok";
+                """.trimIndent(),
+                inspectHandles = true,
+            ),
+        )
+    }
+
+    @Test
+    fun dispatchedCallsRetainOnlyObjectResultsUntilDeliveryAndRollBackFailedPosts() {
+        assertEquals(
+            "ok",
+            evaluateRuntime(
+                """
+                const bridge = $JS_WEB_VIEW_BRIDGE;
+                const { objectByHandle, refCountByHandle, unpublishedHandles } = __diagnostics;
+                bridge.dispatch(["w", "(x => x || {})"], 1);
+                const fn = messages.pop()[2][1] % 4294967296;
+                const baseline = objectByHandle.size;
+                bridge.dispatch(["c", fn, null, [42], true], 2);
+                check(messages.pop()[0] === "r", "primitive results must not carry a reference");
+                bridge.dispatch(["c", fn, null, [], true], 3);
+                const [tag, id, result] = messages.pop();
+                const handle = result[1] % 4294967296;
+                check(tag === "R" && id === 3 && refCountByHandle.get(handle) === 2, "missing transit reference");
+                bridge.dispatch(["r*", [handle, -2]]);
+                postFailure = true;
+                try { bridge.dispatch(["c", fn, null, [], true], 4); } catch (_) {}
+                check(objectByHandle.size === baseline, "failed post leaked an object");
+                check(refCountByHandle.size === 1 && unpublishedHandles.size === 0, "failed post leaked a reference");
+                return "ok";
+                """.trimIndent(),
+                inspectHandles = true,
+            ),
+        )
+    }
+
+    @Test
     fun promiseCreationPublishesAllHandlesInOneReply() {
         assertEquals(
             "ok",
@@ -488,6 +538,7 @@ class JsWebViewRuntimeTest {
                 __callback(value, Symbol("unsupported")).catch(() => {});
                 __callback(value).catch(() => {});
                 const callback = messages.pop();
+                check(callback[5] === 1, "failed encoding must not consume a call number");
                 const handle = callback[4][0][1] % 4294967296;
                 check(refCountByHandle.get(handle) === 2, "retry needs the implicit native and temporary callback references");
                 bridge.dispatch(["+", callback[1], ["u"]]);
@@ -514,6 +565,18 @@ class JsWebViewRuntimeTest {
                 } finally {
                     postFailure = false;
                 }
+                bridge.dispatch(["f", 2], 6);
+                bridge.dispatch(["s", 0, "__notify", messages.pop()[2]], 7);
+                bridge.asNotification(__notify)("queued");
+                const notification = messages.pop();
+                check(notification.length === 5, "notifications must not reserve a place in the idle check");
+                __callback();
+                const next = messages.pop();
+                check(next[5] === 2, "failed posts and notifications must not consume call numbers");
+                bridge.dispatch(["e!", false], 8);
+                check(messages.pop()[3] === 2, "barrier must include preceding native calls");
+                bridge.dispatch(["+", notification[1], ["u"]]);
+                bridge.dispatch(["+", next[1], ["u"]]);
                 return "ok";
                 """.trimIndent(),
                 inspectHandles = true,
@@ -541,6 +604,7 @@ class JsWebViewRuntimeTest {
                 __callback(value, Symbol("unsupported")).catch(() => {});
                 check(messages.length === 1, "only the inner callback should be posted");
                 const callback = messages.pop();
+                check(callback[5] === 1, "calls must be numbered in post order");
                 const handle = callback[4][0][1] % 4294967296;
                 const state = __diagnostics;
                 check(state.pendingJsCallbacks.size === 1, "only the inner callback should remain pending");

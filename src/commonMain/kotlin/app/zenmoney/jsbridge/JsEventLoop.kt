@@ -210,7 +210,7 @@ class JsEventLoop(
     @Volatile
     var onCompletion: (isCancelled: Boolean, exception: Throwable?) -> Unit = { _, _ -> }
 
-    private val dispatcher =
+    internal val dispatcher =
         requireNotNull(context[ContinuationInterceptor] as? CoroutineDispatcher) {
             "JsEventLoop context must contain a single-threaded CoroutineDispatcher"
         }.also {

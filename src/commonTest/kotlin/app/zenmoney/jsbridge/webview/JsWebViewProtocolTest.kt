@@ -303,6 +303,7 @@ class JsWebViewProtocolTest {
                     override fun onSuccess(
                         requestId: Int,
                         result: JsWebViewReply,
+                        afterCall: Int,
                     ) {
                         assertEquals(3, requestId)
                         messages += assertIs<JsWebViewProtocolValue>(result)
@@ -318,6 +319,8 @@ class JsWebViewProtocolTest {
                         callbackId: Int,
                         thiz: JsWebViewProtocolValue,
                         args: List<JsWebViewProtocolValue>,
+                        call: Int,
+                        kind: JsWebViewCallbackKind,
                     ) = error("Unexpected function")
 
                     override fun onDeallocate(handle: Int) = error("Unexpected deallocate")
@@ -367,12 +370,14 @@ class JsWebViewProtocolTest {
     fun dispatchesFunctionMessageAsProtocolValues() {
         var receivedThis: JsWebViewProtocolValue? = null
         var receivedArgs: List<JsWebViewProtocolValue>? = null
+        val deliveries = mutableListOf<Pair<Int, JsWebViewCallbackKind>>()
         val handler =
             JsWebViewMessageHandler(
                 object : JsWebViewMessageHandler.Listener {
                     override fun onSuccess(
                         requestId: Int,
                         result: JsWebViewReply,
+                        afterCall: Int,
                     ) = error("Unexpected result")
 
                     override fun onFailure(
@@ -385,9 +390,12 @@ class JsWebViewProtocolTest {
                         callbackId: Int,
                         thiz: JsWebViewProtocolValue,
                         args: List<JsWebViewProtocolValue>,
+                        call: Int,
+                        kind: JsWebViewCallbackKind,
                     ) {
                         assertEquals(5, jsCallbackId)
                         assertEquals(8, callbackId)
+                        deliveries += call to kind
                         receivedThis = thiz
                         receivedArgs = args
                     }
@@ -417,6 +425,19 @@ class JsWebViewProtocolTest {
         assertEquals(true, receivedArgs?.get(2)?.decodeBoolean())
         assertEquals(2.5, receivedArgs?.get(3)?.decodeNumber())
         assertEquals(9007199254740992.0, receivedArgs?.get(4)?.decodeBigInt())
+
+        handler.handle("""["f",5,8,["h",0],[],1]""")
+        handler.handle("""["F",5,8,["h",0],[],2]""")
+        handler.handle("""["a",5,8,["h",0],[],3]""")
+        assertEquals(
+            listOf(
+                0 to JsWebViewCallbackKind.NOTIFICATION,
+                1 to JsWebViewCallbackKind.CALL,
+                2 to JsWebViewCallbackKind.NOTIFICATION,
+                3 to JsWebViewCallbackKind.CANCELLABLE_NOTIFICATION,
+            ),
+            deliveries,
+        )
     }
 
     @Test
@@ -431,6 +452,7 @@ class JsWebViewProtocolTest {
                     override fun onSuccess(
                         requestId: Int,
                         result: JsWebViewReply,
+                        afterCall: Int,
                     ) {
                         assertEquals(6, requestId)
                         reply = assertIs<JsWebViewPromiseReply>(result)
@@ -449,6 +471,8 @@ class JsWebViewProtocolTest {
                         callbackId: Int,
                         thiz: JsWebViewProtocolValue,
                         args: List<JsWebViewProtocolValue>,
+                        call: Int,
+                        kind: JsWebViewCallbackKind,
                     ) = error("Unexpected function")
 
                     override fun onDeallocate(handle: Int) {
@@ -478,6 +502,7 @@ class JsWebViewProtocolTest {
                     override fun onSuccess(
                         requestId: Int,
                         result: JsWebViewReply,
+                        afterCall: Int,
                     ) {
                         dispatchCount++
                     }
@@ -494,6 +519,8 @@ class JsWebViewProtocolTest {
                         callbackId: Int,
                         thiz: JsWebViewProtocolValue,
                         args: List<JsWebViewProtocolValue>,
+                        call: Int,
+                        kind: JsWebViewCallbackKind,
                     ) {
                         dispatchCount++
                     }
@@ -506,6 +533,10 @@ class JsWebViewProtocolTest {
 
         listOf(
             """["r",3,7] trailing""",
+            """["r",3,7,0]""",
+            """["r",3,7,1,2]""",
+            """["f",5,8,["h",0],[],-1]""",
+            """["F",5,8,["h",0],[]]""",
             """["r",18446744073709551617,7]""",
             """["r",3,["h",18446744073709551617]]""",
             """["p",6,"resolve","reject"]""",
@@ -531,6 +562,7 @@ class JsWebViewProtocolTest {
                     override fun onSuccess(
                         requestId: Int,
                         result: JsWebViewReply,
+                        afterCall: Int,
                     ) = error("Unexpected result")
 
                     override fun onFailure(
@@ -543,6 +575,8 @@ class JsWebViewProtocolTest {
                         callbackId: Int,
                         thiz: JsWebViewProtocolValue,
                         args: List<JsWebViewProtocolValue>,
+                        call: Int,
+                        kind: JsWebViewCallbackKind,
                     ) = error("Unexpected function")
 
                     override fun onDeallocate(handle: Int) = error("Unexpected deallocate")

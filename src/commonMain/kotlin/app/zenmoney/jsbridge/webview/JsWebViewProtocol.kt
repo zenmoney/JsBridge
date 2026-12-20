@@ -1,6 +1,7 @@
 package app.zenmoney.jsbridge.webview
 
 import androidx.collection.IntIntMap
+import app.zenmoney.jsbridge.JS_RUNTIME_BRIDGE
 import app.zenmoney.jsbridge.JsContextClosedException
 import app.zenmoney.jsbridge.expectJsonChar
 import app.zenmoney.jsbridge.expectJsonEnd
@@ -41,8 +42,12 @@ internal enum class JsWebViewProtocolCode(
 
     CALLBACK_RUNTIME_READY("i"),
     CALLBACK_RESULT("r"),
+    CALLBACK_RETAINED_RESULT("R"),
     CALLBACK_ERROR("e"),
+    CALLBACK_EXCEPTION("j"),
     CALLBACK_FUNCTION("f"),
+    CALLBACK_ORDERED_NOTIFICATION("F"),
+    CALLBACK_CANCELLABLE_NOTIFICATION("a"),
     CALLBACK_PROMISE_CREATED("p"),
     CALLBACK_DEALLOCATE("d"),
     CALLBACK_SCRIPT_WRAPPED("x"),
@@ -181,15 +186,20 @@ internal value class JsWebViewMessage private constructor(
                 ",$receiverHandle,${key.toJson()},${value.value}",
             )
 
+        // An evaluation completion without a value returns undefined. Its ordinary reply
+        // orders us after previous commands without running a user function or parsing a script.
+        val barrier = message(JsWebViewProtocolCode.COMMAND_COMPLETE_EVALUATION, ",false")
+
         @Suppress("FunctionName")
         fun CallFunction(
             functionHandle: Int,
             thisHandle: Int?,
             args: List<JsWebViewProtocolValue>,
+            inlineError: Boolean = false,
         ): JsWebViewMessage =
             message(
                 JsWebViewProtocolCode.COMMAND_CALL_FUNCTION,
-                ",$functionHandle,${thisHandle ?: "null"},${args.toJsonArray { it.value }}",
+                ",$functionHandle,${thisHandle ?: "null"},${args.toJsonArray { it.value }}" + if (inlineError) ",true" else "",
             )
 
         @Suppress("FunctionName")
@@ -303,6 +313,11 @@ internal value class JsWebViewProtocolHandle private constructor(
 
 internal sealed interface JsWebViewReply
 
+/** A dispatched call keeps its object alive until the dispatcher accepts or discards the reply. */
+internal class JsWebViewRetainedResult(
+    val handle: JsWebViewProtocolHandle,
+) : JsWebViewReply
+
 internal class JsWebViewPromiseReply(
     val resolve: JsWebViewProtocolValue,
     val reject: JsWebViewProtocolValue,
@@ -402,6 +417,12 @@ private fun String.readProtocolValueType(): JsWebViewProtocolValueType =
         }
     }
 
+internal enum class JsWebViewCallbackKind {
+    CALL,
+    NOTIFICATION,
+    CANCELLABLE_NOTIFICATION,
+}
+
 internal class JsWebViewMessageHandler(
     private val listener: Listener,
 ) {
@@ -411,6 +432,7 @@ internal class JsWebViewMessageHandler(
         fun onSuccess(
             requestId: Int,
             result: JsWebViewReply,
+            afterCall: Int = 0,
         )
 
         fun onFailure(
@@ -418,11 +440,20 @@ internal class JsWebViewMessageHandler(
             error: JsWebViewProtocolValue,
         )
 
+        fun onException(
+            requestId: Int,
+            name: String,
+            message: String,
+            afterCall: Int,
+        ): Unit = error("Unexpected JavaScript exception")
+
         fun onFunction(
             jsCallbackId: Int,
             callbackId: Int,
             thiz: JsWebViewProtocolValue,
             args: List<JsWebViewProtocolValue>,
+            call: Int,
+            kind: JsWebViewCallbackKind,
         )
 
         fun onDeallocate(handle: Int)
@@ -441,6 +472,7 @@ internal class JsWebViewMessageHandler(
 
         when (type) {
             JsWebViewProtocolCode.CALLBACK_RESULT,
+            JsWebViewProtocolCode.CALLBACK_RETAINED_RESULT,
             JsWebViewProtocolCode.CALLBACK_ERROR,
             JsWebViewProtocolCode.CALLBACK_SCRIPT_WRAPPED,
             -> {
@@ -451,17 +483,39 @@ internal class JsWebViewMessageHandler(
                 if (type == JsWebViewProtocolCode.CALLBACK_SCRIPT_WRAPPED) {
                     // Only the request header is needed on the native message thread.
                     listener.onScriptWrapped(requestId) { message.readCallbackValue(valueStart).decodeString() }
+                } else if (type == JsWebViewProtocolCode.CALLBACK_ERROR) {
+                    listener.onFailure(requestId, message.readCallbackValue(valueStart))
                 } else {
-                    val value = message.readCallbackValue(valueStart)
-                    if (type == JsWebViewProtocolCode.CALLBACK_RESULT) {
-                        listener.onSuccess(requestId, value)
-                    } else {
-                        listener.onFailure(requestId, value)
-                    }
+                    val end = message.decodeProtocolValueEnd(valueStart)
+                    val value = JsWebViewProtocolValue.fromEncoded(message.substring(valueStart, end))
+                    val reply =
+                        if (type == JsWebViewProtocolCode.CALLBACK_RETAINED_RESULT) {
+                            JsWebViewRetainedResult(value.decodeHandle().also { check(it.handle != 0) })
+                        } else {
+                            value
+                        }
+                    listener.onSuccess(requestId, reply, message.readCallNumber(end))
                 }
             }
 
-            JsWebViewProtocolCode.CALLBACK_FUNCTION -> {
+            JsWebViewProtocolCode.CALLBACK_EXCEPTION -> {
+                val request = message.decodePackedProtocolInt(index)
+                val nameStart = message.expectJsonChar(request.decodedProtocolIndex(), ',').let { message.skipJsonWhitespace(it) }
+                val nameEnd = message.decodeProtocolValueEnd(nameStart)
+                val messageStart = message.expectJsonChar(nameEnd, ',').let { message.skipJsonWhitespace(it) }
+                val messageEnd = message.decodeProtocolValueEnd(messageStart)
+                listener.onException(
+                    request.decodedProtocolInt(),
+                    JsWebViewProtocolValue.fromEncoded(message.substring(nameStart, nameEnd)).decodeString(),
+                    JsWebViewProtocolValue.fromEncoded(message.substring(messageStart, messageEnd)).decodeString(),
+                    message.readCallNumber(messageEnd),
+                )
+            }
+
+            JsWebViewProtocolCode.CALLBACK_FUNCTION,
+            JsWebViewProtocolCode.CALLBACK_ORDERED_NOTIFICATION,
+            JsWebViewProtocolCode.CALLBACK_CANCELLABLE_NOTIFICATION,
+            -> {
                 val jsCallback = message.decodePackedProtocolInt(index)
                 val jsCallbackId = jsCallback.decodedProtocolInt()
                 index = message.expectJsonChar(jsCallback.decodedProtocolIndex(), ',')
@@ -493,8 +547,15 @@ internal class JsWebViewMessageHandler(
                     }
                     args = decodedArgs
                 }
-                message.expectProtocolMessageEnd(index)
-                listener.onFunction(jsCallbackId, callbackId, thiz, args)
+                val call = message.readCallNumber(index)
+                if (type != JsWebViewProtocolCode.CALLBACK_FUNCTION) check(call > 0) { "Ordered notification requires a call number" }
+                val kind =
+                    when {
+                        type == JsWebViewProtocolCode.CALLBACK_CANCELLABLE_NOTIFICATION -> JsWebViewCallbackKind.CANCELLABLE_NOTIFICATION
+                        call == 0 || type == JsWebViewProtocolCode.CALLBACK_ORDERED_NOTIFICATION -> JsWebViewCallbackKind.NOTIFICATION
+                        else -> JsWebViewCallbackKind.CALL
+                    }
+                listener.onFunction(jsCallbackId, callbackId, thiz, args, call, kind)
             }
 
             JsWebViewProtocolCode.CALLBACK_PROMISE_CREATED -> {
@@ -544,8 +605,12 @@ private fun String.decodePackedProtocolCallbackType(startIndex: Int): Long {
         when (this[index + 1]) {
             JsWebViewProtocolCode.CALLBACK_RUNTIME_READY.value[0] -> JsWebViewProtocolCode.CALLBACK_RUNTIME_READY
             JsWebViewProtocolCode.CALLBACK_RESULT.value[0] -> JsWebViewProtocolCode.CALLBACK_RESULT
+            JsWebViewProtocolCode.CALLBACK_RETAINED_RESULT.value[0] -> JsWebViewProtocolCode.CALLBACK_RETAINED_RESULT
             JsWebViewProtocolCode.CALLBACK_ERROR.value[0] -> JsWebViewProtocolCode.CALLBACK_ERROR
+            JsWebViewProtocolCode.CALLBACK_EXCEPTION.value[0] -> JsWebViewProtocolCode.CALLBACK_EXCEPTION
             JsWebViewProtocolCode.CALLBACK_FUNCTION.value[0] -> JsWebViewProtocolCode.CALLBACK_FUNCTION
+            JsWebViewProtocolCode.CALLBACK_CANCELLABLE_NOTIFICATION.value[0] -> JsWebViewProtocolCode.CALLBACK_CANCELLABLE_NOTIFICATION
+            JsWebViewProtocolCode.CALLBACK_ORDERED_NOTIFICATION.value[0] -> JsWebViewProtocolCode.CALLBACK_ORDERED_NOTIFICATION
             JsWebViewProtocolCode.CALLBACK_PROMISE_CREATED.value[0] -> JsWebViewProtocolCode.CALLBACK_PROMISE_CREATED
             JsWebViewProtocolCode.CALLBACK_DEALLOCATE.value[0] -> JsWebViewProtocolCode.CALLBACK_DEALLOCATE
             JsWebViewProtocolCode.CALLBACK_SCRIPT_WRAPPED.value[0] -> JsWebViewProtocolCode.CALLBACK_SCRIPT_WRAPPED
@@ -558,6 +623,17 @@ private fun String.readCallbackValue(start: Int): JsWebViewProtocolValue {
     val end = decodeProtocolValueEnd(start)
     expectProtocolMessageEnd(end)
     return JsWebViewProtocolValue.fromEncoded(substring(start, end))
+}
+
+// An omitted call number means a notification or a reply without earlier native calls.
+private fun String.readCallNumber(index: Int): Int {
+    if (peekJsonChar(index, ']')) {
+        expectProtocolMessageEnd(index)
+        return 0
+    }
+    val number = decodePackedProtocolInt(expectJsonChar(index, ','))
+    expectProtocolMessageEnd(number.decodedProtocolIndex())
+    return number.decodedProtocolInt().also { check(it > 0) }
 }
 
 private fun String.decodeProtocolValueEnd(startIndex: Int): Int {
@@ -616,7 +692,7 @@ private fun String.expectProtocolMessageEnd(startIndex: Int) {
 }
 
 // A symbol keeps the runtime out of page code that copies or removes string-named globals.
-internal const val JS_WEB_VIEW_BRIDGE = "globalThis[globalThis.Symbol.for('app.zenmoney.jsbridge')]"
+internal const val JS_WEB_VIEW_BRIDGE = JS_RUNTIME_BRIDGE
 internal const val JS_WEB_VIEW_ANDROID_INTERFACE = "__appZenmoneyJsBridgeNative"
 internal const val JS_WEB_VIEW_IOS_HANDLER = "appZenmoneyJsBridge"
 
@@ -647,9 +723,15 @@ private fun buildJsWebViewRuntimeInstaller(): String =
             maxGraphId: 2147483647,
         });
         let wrapScript = ($jsWebViewAcornScriptWrapperSource);
+        const isPromise = $jsIsPromise;
+    """ + jsWebViewRuntimeBody()
+
+// Drop indentation only from this body. It contains no multiline literals. Keep the
+// embedded parser and codec above untouched, including their whitespace and comments.
+private fun jsWebViewRuntimeBody(): String =
+    """
         const objectByHandle = new Map();
         const handleByObject = new WeakMap();
-        const isPromise = $jsIsPromise;
         // Native wrappers share one reference; callbacks add temporary references to the same count.
         const refCountByHandle = new Map();
         const pendingJsCallbacks = new Map();
@@ -670,6 +752,11 @@ private fun buildJsWebViewRuntimeInstaller(): String =
         const maxHandle = 2147483647;
         let nextHandle = 1;
         let nextJsCallbackId = 1;
+        let postedCalls = 0;
+        const notificationReceiver = {};
+        const orderedNotificationReceiver = {};
+        const cancellableNotificationReceiver = {};
+        const deferredResults = new WeakMap();
 
         objectByHandle.set(0, globalThis);
         handleByObject.set(globalThis, 0);
@@ -850,6 +937,27 @@ private fun buildJsWebViewRuntimeInstaller(): String =
                 encode(promise, handles, ${JsWebViewProtocolHandleType.PROMISE.code}) + ']';
         }
 
+        // A dispatched call must not require synchronous property reads from native code.
+        function postException(requestId, error, afterCall) {
+            let name = "Error";
+            let message = "JavaScript exception";
+            if (error === null || (typeof error !== "object" && typeof error !== "function")) {
+                message = String(error);
+            } else {
+                // Either property can be a throwing getter.
+                try {
+                    const value = error.name;
+                    if (typeof value === "string") name = value;
+                } catch (_) {}
+                try {
+                    const value = error.message;
+                    if (typeof value === "string") message = value;
+                } catch (_) {}
+            }
+            post('[${JsWebViewProtocolCode.CALLBACK_EXCEPTION.toJson()},' + requestId + ',' +
+                coreCodec.stringifyJson(name) + ',' + coreCodec.stringifyJson(message) + (afterCall ? ',' + afterCall : '') + ']');
+        }
+
         function runCommand (command, handles) {
             switch (command[0]) {
                 case ${JsWebViewProtocolCode.COMMAND_COMPLETE_EVALUATION.toJson()}: {
@@ -895,21 +1003,32 @@ private fun buildJsWebViewRuntimeInstaller(): String =
                     const callbackId = command[1];
                     return encode(function (...args) {
                         if (disposed) throw new Error(contextClosedMessage);
-                        const thiz = this;
+                        const orderedNotification = this === orderedNotificationReceiver;
+                        const cancellableNotification = this === cancellableNotificationReceiver;
+                        const thiz = orderedNotification || cancellableNotification || this === notificationReceiver ? globalThis : this;
                         return new Promise((resolve, reject) => {
                             const jsCallbackId = nextJsCallbackId++;
                             const callbackHandles = [];
+                            let call = 0;
                             try {
                                 const encodedThis = encode(thiz, callbackHandles);
                                 const encodedArgs = encodeAsList(args, callbackHandles);
                                 retainCallbackHandles(callbackHandles);
                                 pendingJsCallbacks.set(jsCallbackId, { resolve, reject, handles: callbackHandles });
+                                // Number calls that must precede an idle reply. Encoding can reenter this function
+                                // or fail, and a failed post must leave no gap for the next idle check.
+                                if (this !== notificationReceiver) call = ++postedCalls;
+                                const type = orderedNotification
+                                    ? '${JsWebViewProtocolCode.CALLBACK_ORDERED_NOTIFICATION.toJson()}'
+                                    : cancellableNotification ? '${JsWebViewProtocolCode.CALLBACK_CANCELLABLE_NOTIFICATION.toJson()}'
+                                    : '${JsWebViewProtocolCode.CALLBACK_FUNCTION.toJson()}';
                                 post(
-                                    '[${JsWebViewProtocolCode.CALLBACK_FUNCTION.toJson()},' +
-                                    jsCallbackId + ',' + callbackId + ',' + encodedThis + ',' + encodedArgs + ']'
+                                    '[' + type + ',' +
+                                    jsCallbackId + ',' + callbackId + ',' + encodedThis + ',' + encodedArgs + (call ? ',' + call : '') + ']'
                                 );
                                 commitHandles(callbackHandles);
                             } catch (error) {
+                                if (call && call === postedCalls) postedCalls--;
                                 if (pendingJsCallbacks.delete(jsCallbackId)) releaseCallbackHandles(callbackHandles);
                                 rollbackHandles(callbackHandles);
                                 reject(error);
@@ -933,7 +1052,11 @@ private fun buildJsWebViewRuntimeInstaller(): String =
                     const f = objectByHandle.get(command[1]);
                     const thiz = command[2] == null ? globalThis : objectByHandle.get(command[2]);
                     const value = f.apply(thiz, command[3].map(decode));
-                    return encode(value, handles);
+                    if (handles && value !== null && typeof value === "object") {
+                        const read = deferredResults.get(value);
+                        if (read) return read;
+                    }
+                    return handles === undefined ? undefined : encode(value, handles);
                 }
 
                 case ${JsWebViewProtocolCode.COMMAND_CONSTRUCT.toJson()}: {
@@ -955,8 +1078,46 @@ private fun buildJsWebViewRuntimeInstaller(): String =
             }
         }
 
+        function postResult(id, result, handles, afterCall, dispatched) {
+            // While delivery waits for earlier calls another wrapper can release the same object.
+            const hold = dispatched && handles.length;
+            const tag = hold ? '${JsWebViewProtocolCode.CALLBACK_RETAINED_RESULT.toJson()}' : '${JsWebViewProtocolCode.CALLBACK_RESULT.toJson()}';
+            if (hold) retainHandle(handles[0]);
+            try {
+                post('[' + tag + ',' + id + ',' + result + (afterCall ? ',' + afterCall : '') + ']');
+            } catch (error) {
+                if (hold) releaseHandle(handles[0]);
+                throw error;
+            }
+        }
+
+        async function finishCall(id, read, handles, afterCall, dispatched) {
+            await undefined;
+            if (disposed) return;
+            try {
+                postResult(id, encode(read(), handles), handles, afterCall, dispatched);
+                commitHandles(handles);
+            } catch (error) {
+                rollbackHandles(handles);
+                postException(id, error, afterCall);
+            }
+        }
+
         const bridge = {
             sessionId,
+            // Only notifications covered by a state snapshot may arrive after an idle reply.
+            asNotification(callback, mode) {
+                if (mode === "cancellable") return callback.bind(cancellableNotificationReceiver);
+                if (mode === "ordered") return callback.bind(orderedNotificationReceiver);
+                return callback.bind(notificationReceiver);
+            },
+            // Returning this token samples read() one microtask later in the same reply.
+            // Ordinary functions, objects and Promises keep their normal return semantics.
+            deferResult(read) {
+                const token = {};
+                deferredResults.set(token, read);
+                return token;
+            },
             addDisposeCallback (callback) {
                 if (disposed) {
                     try { callback(); } catch (_) {}
@@ -987,6 +1148,13 @@ private fun buildJsWebViewRuntimeInstaller(): String =
                 if (disposed) return;
                 if (requestId !== undefined) {
                     const handles = [];
+                    // Only dispatched calls and barriers wait for delivery of earlier native calls.
+                    // Blocking calls must never wait for the dispatcher that is making the request.
+                    const dispatched = message[0] === ${JsWebViewProtocolCode.COMMAND_CALL_FUNCTION.toJson()} && message[4] === true;
+                    const afterCall = (
+                        dispatched ||
+                        message[0] === ${JsWebViewProtocolCode.COMMAND_COMPLETE_EVALUATION.toJson()} && message.length === 2
+                    ) ? postedCalls : 0;
                     try {
                         if (message[0] === ${JsWebViewProtocolCode.COMMAND_WRAP_SCRIPT.toJson()}) {
                             const script = wrapScript(message[1], requestId, message[2]);
@@ -996,11 +1164,20 @@ private fun buildJsWebViewRuntimeInstaller(): String =
                         if (message[0] === ${JsWebViewProtocolCode.COMMAND_CREATE_PROMISE.toJson()}) {
                             post(promiseReply(requestId, handles));
                         } else {
-                            post('[${JsWebViewProtocolCode.CALLBACK_RESULT.toJson()},' + requestId + ',' + runCommand(message, handles) + ']');
+                            const result = runCommand(message, handles);
+                            if (typeof result === "function") {
+                                finishCall(requestId, result, handles, afterCall, dispatched);
+                                return;
+                            }
+                            postResult(requestId, result, handles, afterCall, dispatched);
                         }
                         commitHandles(handles);
                     } catch (error) {
                         rollbackHandles(handles);
+                        if (dispatched) {
+                            postException(requestId, error, afterCall);
+                            return;
+                        }
                         const errorHandles = [];
                         try {
                             post('[${JsWebViewProtocolCode.CALLBACK_ERROR.toJson()},' + requestId + ',' + encode(error, errorHandles) + ']');
@@ -1010,6 +1187,12 @@ private fun buildJsWebViewRuntimeInstaller(): String =
                             throw postError;
                         }
                     }
+                    return;
+                }
+
+                if (message[0] === ${JsWebViewProtocolCode.COMMAND_CALL_FUNCTION.toJson()}) {
+                    // This call has no result listener. A JS exception is not a native evaluation failure.
+                    try { runCommand(message); } catch (_) {}
                     return;
                 }
 
@@ -1047,7 +1230,9 @@ private fun buildJsWebViewRuntimeInstaller(): String =
         });
         if (sessionId !== null) post('[${JsWebViewProtocolCode.CALLBACK_RUNTIME_READY.toJson()},' + sessionId + ']');
     })
-    """.trimIndent()
+    """.lineSequence().joinToString("\n") {
+        it.trimStart()
+    }
 
 internal fun createJsWebViewRuntimeScript(sessionId: Int): String = "$jsWebViewRuntimeInstaller($sessionId); true;"
 

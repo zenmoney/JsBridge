@@ -1,15 +1,18 @@
 package app.zenmoney.jsbridge
 
 import androidx.collection.intIntMapOf
+import app.zenmoney.jsbridge.TimerProtocol.withTimerWebView
 import app.zenmoney.jsbridge.serialization.ExpressionValueCodec
 import app.zenmoney.jsbridge.serialization.JsValueWire
 import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_BRIDGE
 import app.zenmoney.jsbridge.webview.JsWebViewMessage
+import app.zenmoney.jsbridge.webview.JsWebViewProtocolHandleType
 import app.zenmoney.jsbridge.webview.JsWebViewProtocolValue
 import app.zenmoney.jsbridge.webview.TestJsWebView
 import app.zenmoney.jsbridge.webview.jsWebViewDisposeRuntimeScript
 import app.zenmoney.jsbridge.webview.jsWebViewRuntimeScript
 import app.zenmoney.jsbridge.webview.testJsWebViewContext
+import app.zenmoney.jsbridge.webview.withEngineBackedWebView
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -29,6 +32,112 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class JsWebViewContextProtocolTest {
+    @Test
+    fun dispatchedCallWaitsForTheScriptBeingWrappedAndRetainsItsArguments() =
+        runTest {
+            withTimerWebView(JsEventLoopPolicies()) { context, _, view ->
+                val read = context.evaluateScript("globalThis.state = 0; arg => { globalThis.observed = state + arg.n }") as JsFunction
+                val argument = context.evaluateScript("({n: 2})")
+                val forward = view.onMessage
+                view.onMessage = { message ->
+                    forward(message)
+                    if (message.startsWith("""["x",""")) {
+                        view.onMessage = forward
+                        read.use { function ->
+                            argument.use { context.invokeAfterPendingTasks(function, listOf(it)) }
+                        }
+                    }
+                }
+                context.evaluateScript("globalThis.state = 40").close()
+                testScheduler.runCurrent()
+                assertEquals(42, context.evaluateScript("observed").use { it.int })
+            }
+        }
+
+    @Test
+    fun disposingTheCallOrClosingTheContextDuringWrappingPreventsSubmission() =
+        runTest {
+            for (close in listOf(false, true)) {
+                withTimerWebView(JsEventLoopPolicies()) { context, _, view ->
+                    val function = context.evaluateScript("() => 42") as JsFunction
+                    var delivered = false
+                    view.resetTraffic()
+                    val forward = view.onMessage
+                    view.onMessage = { message ->
+                        forward(message)
+                        if (message.startsWith("""["x",""")) {
+                            view.onMessage = forward
+                            val handle = checkNotNull(context.invokeAfterPendingTasks(function) { delivered = true })
+                            function.close()
+                            if (close) context.close() else handle.dispose()
+                        }
+                    }
+                    if (close) {
+                        assertFailsWith<JsContextClosedException> { context.evaluateScript("42").close() }
+                    } else {
+                        context.evaluateScript("42").close()
+                    }
+                    testScheduler.runCurrent()
+                    assertEquals(0, view.functionCalls)
+                    assertFalse(delivered)
+                    assertEquals(close, context.isClosed)
+                }
+            }
+        }
+
+    @Test
+    fun dispatchedCallsBorrowArgumentsFromTheirOwnContext() =
+        runTest {
+            withTimerWebView { context, _, view ->
+                val value = CompletableDeferred<String>()
+                jsScoped(context) {
+                    val function = eval("(o, n, s) => (o.value + n) + s") as JsFunction
+                    val args = listOf(eval("({value: 20})"), JsNumber(22), JsString("!"))
+                    view.resetTraffic()
+                    assertFailsWith<IllegalArgumentException> { context.invokeAfterPendingTasks(args = args) {} }
+                    JsEngineContext().use { other ->
+                        assertFailsWith<IllegalArgumentException> { context.invokeAfterPendingTasks(function, listOf(other.NULL)) }
+                    }
+                    context.invokeAfterPendingTasks(function, args) { value.complete(it.getOrThrow()!!.string) }
+                }
+                assertEquals("42!", withTimeout(1_000) { value.await() })
+                assertEquals(1, view.functionCalls)
+                assertEquals(0, view.blockingFunctionCalls)
+            }
+        }
+
+    @Test
+    fun callBeforeAttachmentReleasesArgumentsOnTheOwnerAndDoesNotStrandIdleChecks() =
+        runTest {
+            val keep = TimerProtocol.keep
+            for (policies in listOf(JsEventLoopPolicies(), JsEventLoopPolicies(keep, keep, keep))) {
+                withTimerWebView(policies = null) { context, loop, view ->
+                    var calls = 0
+                    context.globalThis["nativeCall"] = JsFunction(context) { JsNumber(++calls) }
+                    val deliver = view.holdMessage { it.startsWith("""["f",""") }
+                    context
+                        .evaluateScript(
+                            """
+                            globalThis.arg = { value: 42 };
+                            nativeCall.call(arg, arg).then(result => { globalThis.skipped = result === undefined; });
+                            """.trimIndent(),
+                        ).close()
+                    withContext(Dispatchers.Default) { deliver() }
+                    assertEquals(0, view.callbackReplies)
+
+                    loop.attachTo(context, policies)
+                    withTimeout(1_000) { loop.run() }
+                    assertEquals(0, calls)
+                    assertEquals(2, view.callbackReplies, "One discarded callback and the microtask checkpoint")
+                    assertTrue(context.evaluateScript("skipped").use { it.boolean })
+
+                    context.evaluateScript("nativeCall(arg)").close()
+                    withTimeout(1_000) { loop.runAndComplete() }
+                    assertEquals(1, calls)
+                }
+            }
+        }
+
     @Test
     fun deallocationBeforeEventLoopAttachmentDoesNotEscapeTheNativeCallback() {
         val webView =
@@ -307,6 +416,168 @@ class JsWebViewContextProtocolTest {
         reacquired.close()
         context.close()
     }
+
+    @Test
+    fun dispatchedCallsWaitForEarlierNativeCallsEvenWhenTheyArriveOutOfOrder() =
+        runTest {
+            withTimerWebView { context, _, view ->
+                val events = mutableListOf<String>()
+                context.globalThis["nativeCall"] =
+                    JsFunction(context) {
+                        events += it[0].string
+                        JsUndefined()
+                    }
+                val release = view.holdMessage { it.startsWith("""["f",""") }
+                context.evaluateScript("nativeCall('first'); nativeCall('second')").close()
+                val read = context.evaluateScript("() => 'ready'") as JsFunction
+                val fail = context.evaluateScript("() => { throw Error('failed') }") as JsFunction
+                val cancelled = context.invokeAfterPendingTasks { error("Disposed call ran") }
+                context.invokeAfterPendingTasks(read) { events += it.getOrThrow()!!.string }
+                context.invokeAfterPendingTasks(fail) { events += it.exceptionOrNull()!!.message!! }
+                testScheduler.runCurrent()
+                assertEquals(listOf("second"), events)
+                cancelled?.dispose()
+                release()
+                testScheduler.runCurrent()
+                assertEquals(listOf("second", "first", "ready", "failed"), events)
+            }
+        }
+
+    @Test
+    fun dispatchedCallsReportErrorsWithoutReadingThePageAgain() =
+        runTest {
+            withEngineBackedWebView { _, view ->
+                val loop = JsEventLoop(coroutineContext)
+                testJsWebViewContext { view }.use { context ->
+                    context.core.eventLoop = loop
+                    val fail = context.evaluateScript("() => { throw new TypeError('boom') }") as JsFunction
+                    val badGetter = context.evaluateScript("() => { throw { get message() { throw 1 } } }") as JsFunction
+                    val readNull = context.evaluateScript("() => null") as JsFunction
+                    val forward = view.onMessage
+                    var replies = 0
+                    view.onMessage = {
+                        if (!it.startsWith("""["d",""")) replies++
+                        forward(it)
+                    }
+                    val errors = mutableListOf<JsException>()
+                    val values = mutableListOf<JsValue?>()
+                    context.invokeAfterPendingTasks { values.add(it.getOrThrow()) }
+                    context.invokeAfterPendingTasks(readNull) { values.add(it.getOrThrow()) }
+                    context.invokeAfterPendingTasks(fail) { errors.add(assertIs<JsException>(it.exceptionOrNull())) }
+                    context.invokeAfterPendingTasks(badGetter) { errors.add(assertIs<JsException>(it.exceptionOrNull())) }
+                    context.invokeAfterPendingTasks(fail)
+                    testScheduler.runCurrent()
+
+                    assertEquals(4, replies)
+                    assertEquals(listOf<JsValue?>(null, context.NULL), values)
+                    assertEquals("TypeError", errors.first().name)
+                    assertEquals(listOf("boom", "JavaScript exception"), errors.map { it.message })
+                }
+                loop.runAndComplete()
+            }
+        }
+
+    @Test
+    fun unexpectedDispatchedReplyReleasesAllHandlesAndReportsFailure() =
+        runTest {
+            val webView =
+                FakeJsWebView { script ->
+                    val id = requestIdRegex.find(script)?.groupValues?.get(1) ?: return@FakeJsWebView
+                    when (id) {
+                        "2" -> onMessage("""["p",$id,["h",8589934594],["h",8589934595],["h",12884901889]]""")
+                        else -> onMessage("""["r",$id,42]""")
+                    }
+                }
+            val loop = JsEventLoop(coroutineContext)
+            testJsWebViewContext { webView }.use { context ->
+                context.core.eventLoop = loop
+                var failure: Throwable? = null
+                context.evaluateScript("42").close()
+                context.invokeAfterPendingTasks { failure = it.exceptionOrNull() }
+                testScheduler.runCurrent()
+                assertIs<IllegalStateException>(failure)
+                context.evaluateScript("42").close()
+                val release = JsWebViewMessage.UpdateRefCounts(intIntMapOf(1, -1, 2, -1, 3, -1))
+                assertTrue(webView.scripts.last().startsWith(release.toScript()))
+            }
+            loop.runAndComplete()
+        }
+
+    @Test
+    fun disposedCallReleasesALateErrorWithoutInvokingItsCallback() = checkDisposedCall(replyQueued = false)
+
+    @Test
+    fun dispatchedObjectSurvivesReexportWhileWaitingForAnEarlierNativeCall() =
+        runTest {
+            withTimerWebView { context, _, view ->
+                context.globalThis["nativeCall"] = JsFunction(context) { JsUndefined() }
+                val read = context.evaluateScript("globalThis.obj = {x: 42}; () => obj") as JsFunction
+                val release = view.holdMessage { it.startsWith("""["f",""") }
+                context.evaluateScript("nativeCall()").close()
+                var result: Result<Int>? = null
+                read.use {
+                    context.invokeAfterPendingTasks(read) { reply ->
+                        result = reply.mapCatching { jsScoped(context) { (it as JsObject)["x"].int } }
+                    }
+                }
+                // Re-export, release and flush the shared native reference before delivery.
+                context.evaluateScript("obj").close()
+                context.evaluateScript("0").close()
+                assertNull(result)
+                release()
+                testScheduler.runCurrent()
+                assertEquals(42, result!!.getOrThrow())
+            }
+        }
+
+    @Test
+    fun disposingWhileWaitingForAnEarlierNativeCallReleasesTheResult() =
+        runTest {
+            val webView =
+                callbackWebView { id ->
+                    if (id == "2") onMessage("""["R",2,["h",8],1]""") else onMessage("""["r",$id,42]""")
+                }
+            val loop = JsEventLoop(coroutineContext)
+            testJsWebViewContext { webView }.use { context ->
+                context.core.eventLoop = loop
+                val callback = context.createFunction { context.UNDEFINED }
+                val call = checkNotNull(context.invokeAfterPendingTasks(callback) { error("Disposed callback ran") })
+                testScheduler.runCurrent()
+                call.dispose()
+                testScheduler.runCurrent()
+                context.evaluateScript("42").close()
+                // Discard both the shared native reference and the in-flight reference.
+                assertTrue(webView.scripts.last().startsWith(JsWebViewMessage.UpdateRefCounts(intIntMapOf(8, -2)).toScript()))
+            }
+            loop.runAndComplete()
+        }
+
+    @Test
+    fun disposedCallReleasesAQueuedErrorWithoutInvokingItsCallback() = checkDisposedCall(replyQueued = true)
+
+    private fun checkDisposedCall(replyQueued: Boolean) =
+        runTest {
+            val failure = JsWebViewProtocolValue.Handle(8, JsWebViewProtocolHandleType.ERROR)
+            var lateReply: String? = null
+            val webView =
+                callbackWebView { id ->
+                    if (lateReply == null) lateReply = """["e",$id,${failure.value}]""" else onMessage("""["r",$id,42]""")
+                }
+            val loop = JsEventLoop(coroutineContext)
+            testJsWebViewContext { webView }.use { context ->
+                context.core.eventLoop = loop
+                val callback = context.createFunction { context.UNDEFINED }
+                val call = checkNotNull(context.invokeAfterPendingTasks(callback) { error("Disposed callback ran") })
+                val reply = checkNotNull(lateReply)
+                if (replyQueued) webView.onMessage(reply)
+                call.dispose()
+                if (!replyQueued) webView.onMessage(reply)
+                testScheduler.runCurrent()
+                context.evaluateScript("42").close()
+                assertTrue(webView.scripts.last().startsWith(JsWebViewMessage.UpdateRefCounts(intIntMapOf(8, -1)).toScript()))
+            }
+            loop.runAndComplete()
+        }
 
     @Test
     fun batchesReleasesBeforeTheNextRequestWithoutSeparateWebViewCalls() {

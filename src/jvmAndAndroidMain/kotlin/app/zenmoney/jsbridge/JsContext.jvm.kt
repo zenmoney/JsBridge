@@ -49,6 +49,12 @@ actual sealed class JsContext actual constructor(
         thiz: JsValue,
     ): JsValue
 
+    internal actual abstract fun invokeAfterPendingTasks(
+        function: JsFunction?,
+        args: List<JsValue>,
+        onResult: ((Result<JsValue?>) -> Unit)?,
+    ): DisposableHandle?
+
     @Throws(JsException::class)
     internal actual abstract fun callFunctionAsConstructor(
         f: JsFunction,
@@ -191,6 +197,12 @@ actual class JsEngineContext :
                 )
             createResult(v8Value)
         }
+
+    actual override fun invokeAfterPendingTasks(
+        function: JsFunction?,
+        args: List<JsValue>,
+        onResult: ((Result<JsValue?>) -> Unit)?,
+    ): DisposableHandle? = invokeAfterNativeCalls(function, args, onResult)
 
     @Throws(JsException::class)
     actual override fun callFunctionAsConstructor(
