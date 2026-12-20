@@ -5,21 +5,11 @@ import app.zenmoney.jsbridge.JsEventLoopPolicy.ExistingApiAction.OBSERVE
 import app.zenmoney.jsbridge.JsEventLoopPolicy.ExistingApiAction.REPLACE
 import app.zenmoney.jsbridge.JsEventLoopPolicy.MissingApiAction.INSTALL
 import app.zenmoney.jsbridge.JsEventLoopPolicy.MissingApiAction.SKIP
-import app.zenmoney.jsbridge.webview.JS_WEB_VIEW_ANDROID_INTERFACE
-import app.zenmoney.jsbridge.webview.JsWebViewEvaluationEvent
-import app.zenmoney.jsbridge.webview.JsWebViewMessage
-import app.zenmoney.jsbridge.webview.JsWebViewProtocolValue
-import app.zenmoney.jsbridge.webview.TestJsWebView
-import app.zenmoney.jsbridge.webview.testJsWebViewContext
-import kotlinx.coroutines.CoroutineStart
+import app.zenmoney.jsbridge.TimerProtocol.withTimerWebView
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.yield
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -28,213 +18,9 @@ import kotlin.test.assertTrue
 
 class JsWebViewTimerObservationProtocolTest {
     @Test
-    fun aLostWebViewDuringTickDoesNotCancelOtherContextsOrTheirTimers() =
-        assertOtherTimersSurvive { context, webView ->
-            webView.detachOnNextRequest(context.id)
-        }
-
-    @Test
-    fun rendererLossDuringTickDoesNotCancelOtherTimers() =
-        assertOtherTimersSurvive { _, webView ->
-            webView.onNextRequest = { webView.rendererTermination.notifyTerminated(IllegalArgumentException("Renderer failed")) }
-        }
-
-    @Test
-    fun rendererLossDuringSuspendingPromiseEvaluationDoesNotCancelOtherTimers() =
-        assertOtherTimersSurvive { context, webView ->
-            jsScoped(context) {
-                JsPromise {
-                    yield()
-                    webView.onNextRequest = { webView.rendererTermination.notifyTerminated(IllegalStateException("Renderer failed")) }
-                    eval("42")
-                }
-            }
-        }
-
-    @Test
-    fun closingAfterDetachmentBeforeTickResumesDoesNotCancelOtherTimers() =
-        assertOtherTimersSurvive { context, webView ->
-            webView.onNextRequest = { onFailure ->
-                onFailure(JsWebViewContextDetachedException(context.id))
-                context.closeAsync()
-            }
-        }
-
-    @Test
-    fun detachingDuringTickReleasesSuspendedProducerWithoutCancellingOtherTimers() =
-        assertOtherTimersSurvive { context, webView ->
-            jsScoped(context) {
-                JsPromise {
-                    webView.detachOnNextRequest(context.id)
-                    awaitCancellation()
-                }
-            }
-        }
-
-    @Test
-    fun detachingDuringPromiseEvalDoesNotCancelOtherTimers() =
-        assertOtherTimersSurvive { context, webView ->
-            jsScoped(context) {
-                JsPromise {
-                    webView.detachOnNextRequest(context.id)
-                    eval("42")
-                }
-            }
-        }
-
-    @Test
-    fun detachingAcrossCoroutineBoundaryDoesNotCancelOtherTimers() =
-        assertOtherTimersSurvive { context, webView ->
-            jsScoped(context) {
-                JsPromise {
-                    coroutineScope {
-                        yield()
-                        webView.detachOnNextRequest(context.id)
-                        eval("42")
-                    }
-                }
-            }
-        }
-
-    @Test
-    fun detachingDuringPromiseResolutionDoesNotCancelOtherTimers() =
-        assertOtherTimersSurvive { context, webView ->
-            jsScoped(context) {
-                JsPromise {
-                    webView.detachOnNextRequest(context.id)
-                    JsNumber(42)
-                }
-            }
-        }
-
-    @Test
-    fun detachingDuringNativeCallbackDoesNotCancelOtherTimers() =
-        assertOtherTimersSurvive { context, webView ->
-            jsScoped(context) {
-                context.globalThis["nativeCallback"] =
-                    JsFunction {
-                        webView.detachOnNextRequest(context.id)
-                        eval("42")
-                    }
-                eval("nativeCallback()")
-            }
-        }
-
-    @Test
-    fun closingWebViewDuringTickDoesNotCancelOtherContextsOrTheirTimers() =
-        assertOtherTimersSurvive { context, webView -> webView.onNextRequest = { context.closeAsync() } }
-
-    @Test
-    fun closingWebViewBeforeReturningASingletonDoesNotCancelOtherTimers() {
-        for (returnNull in listOf(false, true)) {
-            assertOtherTimersSurvive { context, _ ->
-                jsScoped(context) {
-                    context.globalThis["closeWebView"] =
-                        JsFunction {
-                            val result = if (returnNull) JsNull() else JsUndefined()
-                            context.close()
-                            result
-                        }
-                    eval("closeWebView()")
-                }
-            }
-        }
-    }
-
-    @Test
-    fun closingDuringEvalInSuspendingPromiseDoesNotCancelOtherTimers() =
-        assertOtherTimersSurvive { context, webView ->
-            jsScoped(context) {
-                JsPromise {
-                    webView.onNextRequest = { context.closeAsync() }
-                    eval("42")
-                }
-            }
-        }
-
-    @Test
-    fun closingBeforePromiseExecutorRunsSkipsTheProducer() =
-        assertOtherTimersSurvive { context, _ ->
-            jsScoped(context) {
-                JsPromise { error("Queued producer started after close") }
-                JsPromise(start = CoroutineStart.UNDISPATCHED) { error("Producer started before receiving its callbacks") }
-            }
-            context.closeAsync()
-        }
-
-    @Test
-    fun closingTheOwnerCancelsNestedAsyncAndKeepsOtherContextsRunning() =
-        runTest {
-            withTimerWebView { owner, loop, _ ->
-                JsEngineContext().use { other ->
-                    loop.attachTo(other)
-                    var started = false
-                    var stopped = false
-                    jsScoped(owner) {
-                        JsPromise {
-                            async {
-                                started = true
-                                try {
-                                    awaitCancellation()
-                                } finally {
-                                    stopped = true
-                                }
-                            }.await()
-                        }
-                    }
-                    testScheduler.runCurrent()
-                    assertTrue(started)
-                    owner.closeAsync().join()
-                    withTimeout(1_000) {
-                        jsScoped(other) { assertEquals(42, JsPromise { JsNumber(42) }.await().int) }
-                        loop.runAndComplete()
-                    }
-                    assertTrue(stopped)
-                }
-            }
-        }
-
-    @Test
-    fun closingWhilePromiseIsSuspendedReleasesItsEventLoopJob() =
-        runTest {
-            withTimerWebView { context, eventLoop, _ ->
-                var started = false
-                jsScoped(context) {
-                    JsPromise {
-                        started = true
-                        awaitCancellation()
-                    }
-                }
-                testScheduler.runCurrent()
-                assertTrue(started)
-                context.closeAsync()
-
-                withTimeout(1_000) { eventLoop.runAndComplete() }
-            }
-        }
-
-    private fun assertOtherTimersSurvive(interruptWebView: (JsWebViewContext, TimerProtocolWebView) -> Unit) =
-        runTest {
-            withTimerWebView { context, eventLoop, webView ->
-                JsEngineContext().use { plugin ->
-                    eventLoop.attachTo(plugin)
-                    plugin.evaluateScript("globalThis.timerFinished = false; setTimeout(() => { timerFinished = true; }, 1)").close()
-                    interruptWebView(context, webView)
-
-                    withTimeout(1_000) { eventLoop.run() }
-
-                    assertTrue(context.isClosed)
-                    assertFalse(plugin.isClosed)
-                    assertTrue(plugin.evaluateScript("timerFinished").use { it.boolean })
-                    assertTrue(eventLoop.coroutineContext[Job]!!.isActive)
-                }
-            }
-        }
-
-    @Test
     fun notificationFromFailedAttachmentDoesNotRegisterWorkAfterReattachment() =
         runTest {
-            withTimerWebView(attachOnEntry = false) { context, eventLoop, webView ->
+            withTimerWebView(policies = null) { context, eventLoop, webView ->
                 webView.delayTimerNotifications = true
                 webView.failTickExtraction = true
                 val error =
@@ -381,7 +167,7 @@ class JsWebViewTimerObservationProtocolTest {
     fun unobservedAttachmentsNeedOnlyTwoTicksAndOneCheckpointWithoutExportedPromises() =
         runTest {
             for (policy in listOf(JsEventLoopPolicy(KEEP, SKIP), JsEventLoopPolicy(REPLACE, INSTALL))) {
-                withTimerWebView(attachOnEntry = false) { context, eventLoop, webView ->
+                withTimerWebView(policies = null) { context, eventLoop, webView ->
                     eventLoop.attachTo(context, policies = JsEventLoopPolicies(timers = policy, immediate = policy, nextTick = policy))
                     webView.resetTraffic()
 
@@ -403,7 +189,7 @@ class JsWebViewTimerObservationProtocolTest {
         runTest {
             for (removeTimers in listOf(false, true)) {
                 for (ifMissing in listOf(SKIP, INSTALL)) {
-                    withTimerWebView(attachOnEntry = false) { context, eventLoop, webView ->
+                    withTimerWebView(policies = null) { context, eventLoop, webView ->
                         context
                             .evaluateScript(
                                 """
@@ -468,7 +254,7 @@ class JsWebViewTimerObservationProtocolTest {
     @Test
     fun queuedWakeupsAreCoalescedAndDoNotAwaitNativeReplies() =
         runTest {
-            withTimerWebView(attachOnEntry = false) { context, eventLoop, webView ->
+            withTimerWebView(policies = null) { context, eventLoop, webView ->
                 eventLoop.attachTo(context)
                 webView.delayCallbackReplies = true
                 webView.resetTraffic()
@@ -508,7 +294,7 @@ class JsWebViewTimerObservationProtocolTest {
     fun microtaskChainsDoNotWakeAnAlreadyDrainingQueue() =
         runTest {
             for (scheduler in listOf("setImmediate", "process.nextTick")) {
-                withTimerWebView(attachOnEntry = false) { context, eventLoop, webView ->
+                withTimerWebView(policies = null) { context, eventLoop, webView ->
                     eventLoop.attachTo(context)
                     webView.delayCallbackReplies = true
                     repeat(2) {
@@ -543,7 +329,7 @@ class JsWebViewTimerObservationProtocolTest {
     @Test
     fun nativeCallbackRepliesDoNotRequestRendererAcknowledgements() =
         runTest {
-            withTimerWebView(attachOnEntry = false) { context, eventLoop, webView ->
+            withTimerWebView(policies = null) { context, eventLoop, webView ->
                 eventLoop.attachTo(context)
                 context.globalThis["nativeCall"] =
                     JsFunction(context) { args ->
@@ -575,7 +361,7 @@ class JsWebViewTimerObservationProtocolTest {
     @Test
     fun nativeTimerIdsAndCancellationDoNotDependOnAcknowledgements() =
         runTest {
-            withTimerWebView(attachOnEntry = false) { context, eventLoop, webView ->
+            withTimerWebView(policies = null) { context, eventLoop, webView ->
                 eventLoop.attachTo(context)
                 webView.delayCallbackReplies = true
                 webView.resetTraffic()
@@ -605,7 +391,7 @@ class JsWebViewTimerObservationProtocolTest {
     @Test
     fun rejectedNativeTimerPromisesReleaseRegistrationsAndAreHandled() =
         runTest {
-            withTimerWebView(attachOnEntry = false) { context, eventLoop, webView ->
+            withTimerWebView(policies = null) { context, eventLoop, webView ->
                 context.evaluateScript(jsCaptureTimerMaps).close()
                 eventLoop.attachTo(context)
                 context
@@ -653,7 +439,7 @@ class JsWebViewTimerObservationProtocolTest {
     @Test
     fun mixedObserversShareOnePendingBoundaryAndKeepIntervalTicksLocal() =
         runTest {
-            withTimerWebView(attachOnEntry = false) { context, eventLoop, webView ->
+            withTimerWebView(policies = null) { context, eventLoop, webView ->
                 context
                     .evaluateScript(
                         """
@@ -718,7 +504,7 @@ class JsWebViewTimerObservationProtocolTest {
     @Test
     fun tickSnapshotAccountsForObservedRegistrationsWithoutNotificationRoundTrips() =
         runTest {
-            withTimerWebView(attachOnEntry = false) { context, eventLoop, webView ->
+            withTimerWebView(policies = null) { context, eventLoop, webView ->
                 eventLoop.attachTo(context, policies = JsEventLoopPolicies(timers = JsEventLoopPolicy(OBSERVE, SKIP)))
                 context
                     .evaluateScript(
@@ -760,194 +546,4 @@ class JsWebViewTimerObservationProtocolTest {
                 assertEquals(1, webView.functionCalls, "One disposal RPC restores all observed functions")
             }
         }
-
-    private suspend fun TestScope.withTimerWebView(
-        attachOnEntry: Boolean = true,
-        block: suspend (JsWebViewContext, JsEventLoop, TimerProtocolWebView) -> Unit,
-    ) {
-        JsEngineContext().use { backing ->
-            val webView = TimerProtocolWebView(backing)
-            jsScoped(backing) {
-                eval(TIMER_PROTOCOL_BROWSER_SCRIPT)
-                eval("globalThis.window = globalThis; globalThis.$JS_WEB_VIEW_ANDROID_INTERFACE = {}")
-                val native = eval(JS_WEB_VIEW_ANDROID_INTERFACE) as JsObject
-                native["postMessage"] =
-                    JsFunction { args ->
-                        webView.receiveMessage(args[0].string)
-                        JsUndefined()
-                    }
-            }
-            val context = testJsWebViewContext { webView }
-            val eventLoop = JsEventLoop(coroutineContext)
-            try {
-                if (attachOnEntry) {
-                    eventLoop.attachTo(
-                        context,
-                        policies =
-                            JsEventLoopPolicies(
-                                timers = JsEventLoopPolicy(OBSERVE, SKIP),
-                                immediate = JsEventLoopPolicy(KEEP, SKIP),
-                                nextTick = JsEventLoopPolicy(KEEP, SKIP),
-                            ),
-                    )
-                }
-                block(context, eventLoop, webView)
-            } finally {
-                webView.failNextEvaluation = false
-                context.close()
-                eventLoop.cancel()
-                withTimeout(1_000) { eventLoop.run() }
-            }
-        }
-    }
 }
-
-private class TimerProtocolWebView(
-    private val backing: JsEngineContext,
-) : TestJsWebView() {
-    var delayTimerNotifications = false
-    var delayCallbackReplies = false
-    val delayedCallbackReplies = mutableListOf<String>()
-    val nativeEvents = mutableListOf<String>()
-    val functionResults = mutableListOf<String>()
-    val propertyReads = mutableListOf<String>()
-    var functionCalls = 0
-        private set
-    var callbackReplies = 0
-        private set
-    var callbackReplyAcknowledgements = 0
-        private set
-    private val callRequests = mutableSetOf<String>()
-
-    fun resetTraffic() {
-        nativeEvents.clear()
-        functionResults.clear()
-        propertyReads.clear()
-        functionCalls = 0
-        callbackReplies = 0
-        callbackReplyAcknowledgements = 0
-    }
-
-    fun rejectNotification(message: String) {
-        val id = message.substringAfter(',').substringBefore(',').toInt()
-        backing
-            .evaluateScript(
-                JsWebViewMessage.FailNativeCallback(id, JsWebViewProtocolValue.String("test rejection")).toScript(),
-            ).close()
-    }
-
-    fun flushCallbackReplies() {
-        delayedCallbackReplies.toList().also { delayedCallbackReplies.clear() }.forEach {
-            backing.evaluateScript(it).close()
-        }
-    }
-
-    fun flushTimerNotifications() {
-        delayTimerNotifications = false
-        delayedNotifications.toList().also { delayedNotifications.clear() }.forEach(onMessage)
-    }
-
-    val delayedNotifications = mutableListOf<String>()
-    private var timerListenerId: String? = null
-    var failTickExtraction = false
-    var failNextEvaluation = false
-    var onNextRequest: (((Throwable) -> Unit) -> Unit)? = null
-    var failedEvaluations = 0
-        private set
-
-    fun detachOnNextRequest(contextId: Int) {
-        onNextRequest = { onFailure -> onFailure(JsWebViewContextDetachedException(contextId)) }
-    }
-
-    fun receiveMessage(message: String) {
-        RESULT.find(message)?.let {
-            if (callRequests.remove(it.groupValues[1])) functionResults += it.groupValues[2]
-        }
-        val callbackId = CALLBACK_ID.find(message)?.groupValues?.get(1)
-        if (callbackId != null) EVENT.find(message)?.let { nativeEvents += it.groupValues[1] }
-        if (delayTimerNotifications && callbackId != null) {
-            if (timerListenerId == null) timerListenerId = callbackId
-            if (callbackId == timerListenerId) {
-                delayedNotifications += message
-                return
-            }
-        }
-        onMessage(message)
-    }
-
-    override fun evaluateJavaScript(script: String) {
-        PROPERTY_READ
-            .find(script)
-            ?.groupValues
-            ?.get(1)
-            ?.let { propertyReads += it }
-        if (CALLBACK_REPLY.containsMatchIn(script)) callbackReplies++
-        CALL.find(script)?.let {
-            functionCalls++
-            callRequests += it.groupValues[1]
-        }
-        if (delayCallbackReplies && script.contains(".dispatch([\"+\",")) {
-            delayedCallbackReplies += script
-            return
-        }
-        if (failTickExtraction && TICK_EXTRACTION.containsMatchIn(script)) {
-            failTickExtraction = false
-            // The attachment script has installed its wrappers, but native code has not
-            // finished reading the returned functions. Queue a notification before failing that RPC.
-            backing.evaluateScript("globalThis.failedAttachmentTimer = setTimeout(() => {}, 100)").close()
-            error("Attachment tick extraction failed")
-        }
-        if (failNextEvaluation) {
-            failNextEvaluation = false
-            failedEvaluations++
-            error("WebView no longer accepts the queued disposal command")
-        }
-        backing.evaluateScript(script).close()
-    }
-
-    override fun evaluateJavaScript(
-        script: String,
-        onEvaluationEvent: (JsWebViewEvaluationEvent) -> Unit,
-        onFailure: (Throwable) -> Unit,
-    ) {
-        if (CALLBACK_REPLY.containsMatchIn(script)) callbackReplyAcknowledgements++
-        onNextRequest?.let {
-            onNextRequest = null
-            it(onFailure)
-            return
-        }
-        evaluateJavaScript(script)
-    }
-
-    private companion object {
-        val CALLBACK_REPLY = Regex("""\.dispatch\(\["[+-]",""")
-        val CALL = Regex("""\.dispatch\(\["c",\d+,.*],(\d+)\);$""")
-        val RESULT = Regex("""^\["r",(\d+),(.+)]$""")
-        val EVENT = Regex(""",\["(schedule|cancel|queued|observe)"(?:,|\])""")
-        val CALLBACK_ID = Regex("""^\["f",\d+,(\d+),""")
-        val TICK_EXTRACTION = Regex("""dispatch\(\["g",\d+,"tick"\]""")
-        val PROPERTY_READ = Regex("""dispatch\(\["g",\d+,"([^"]+)"\]""")
-    }
-}
-
-private val TIMER_PROTOCOL_BROWSER_SCRIPT =
-    """
-    (() => {
-        let nextId = 1;
-        const pending = new Map();
-        function schedule(callback, args, repeat) {
-            const id = nextId++;
-            pending.set(id, { callback, args, repeat });
-            return id;
-        }
-        globalThis.setTimeout = function (callback, delay, ...args) { return schedule(callback, args, false); };
-        globalThis.setInterval = function (callback, delay, ...args) { return schedule(callback, args, true); };
-        globalThis.clearTimeout = globalThis.clearInterval = function (id) { pending.delete(id); };
-        globalThis.__fireBrowserTimer = function (id) {
-            const timer = pending.get(id);
-            if (!timer) throw new Error('Unknown browser timer');
-            if (!timer.repeat) pending.delete(id);
-            timer.callback.apply(globalThis, timer.args);
-        };
-    })();
-    """.trimIndent()
