@@ -25,7 +25,11 @@ val JsObject.keys: Set<String>
         jsScoped(context) {
             val keysFunc = eval("Object.keys") as JsFunction
             val keys = keysFunc(this@keys) as JsArray
-            keys.mapTo(linkedSetOf()) { it.toString() }
+            val result = linkedSetOf<String>()
+            for (index in 0 until keys.size) {
+                result.add(keys.getValue(index).use { it.toString() })
+            }
+            result
         }
 
 fun JsObject.toPlainMap(): Map<String, Any?> = context.core.toPlainMap(this)

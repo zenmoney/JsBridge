@@ -103,9 +103,7 @@ actual class JsEngineContext :
         error("Missing JavaScriptCore value")
     }
 
-    actual override var getPlainValueOf: JsScope.(value: JsValue, state: JsPlainValueState) -> Any? = { value, state ->
-        toBasicPlainValue(value, state)
-    }
+    actual override var getPlainValueOf: JsScope.(value: JsValue, state: JsPlainValueState) -> Any? = defaultPlainValueOf
 
     actual override val globalThis: JsObject =
         JsObjectImpl(this, jsContext.globalObject!!)

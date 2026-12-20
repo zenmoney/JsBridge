@@ -84,28 +84,25 @@ val JsValue.isScoped: Boolean
                     ?._scope
         } ?: false
 
-internal fun JsScope.toBasicPlainValue(
-    value: JsValue,
-    state: JsPlainValueState,
-): Any? {
-    return when (value) {
+internal val defaultPlainValueOf: JsScope.(JsValue, JsPlainValueState) -> Any? = { value, _ ->
+    when (value) {
         context.NULL,
         context.UNDEFINED,
         -> null
 
-        is JsBoolean -> return value.toBoolean()
+        is JsBoolean -> value.toBoolean()
 
-        is JsNumber -> return value.toNumber()
+        is JsNumber -> value.toNumber()
 
-        is JsString -> return value.toString()
+        is JsString -> value.toString()
 
-        is JsDate -> return value.toMillis()
+        is JsDate -> value.toMillis()
 
-        is JsUint8Array -> return value.toByteArray()
+        is JsUint8Array -> value.toByteArray()
 
-        is JsArray -> return context.core.toPlainList(value)
+        is JsArray -> context.core.toPlainList(value)
 
-        is JsObject -> return context.core.toPlainMap(value)
+        is JsObject -> context.core.toPlainMap(value)
 
         else -> value.toString()
     }

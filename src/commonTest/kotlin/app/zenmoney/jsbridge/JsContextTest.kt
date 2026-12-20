@@ -482,6 +482,25 @@ abstract class JsContextTest {
     }
 
     @Test
+    fun customPlainValueConverterKeepsScalarsInScopeUntilTraversalEnds() {
+        val convert = context.getPlainValueOf
+        val numbers = mutableListOf<JsNumber>()
+        context.getPlainValueOf = { value, state ->
+            if (value is JsNumber) {
+                assertTrue(value in this)
+                assertTrue(numbers.none { it.isClosed })
+                numbers.add(value)
+            }
+            convert(value, state)
+        }
+
+        val value = context.evaluateScript("[1, {x: 2}]")
+        assertEquals(listOf(1.0, mapOf("x" to 2.0)), value.toPlainValue())
+        assertEquals(2, numbers.size)
+        assertTrue(numbers.all { it.isClosed })
+    }
+
+    @Test
     fun toPlainValueReusesRepeatedObjectReferences() {
         val value =
             context.evaluateScript(

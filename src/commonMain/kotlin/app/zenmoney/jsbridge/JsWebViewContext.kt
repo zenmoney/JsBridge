@@ -86,9 +86,7 @@ class JsWebViewContext internal constructor(
     constructor() : this(createAdapter = ::createJsWebView)
 
     override val core = JsContextCore(this, hasAsyncNativeCallbacks = true)
-    override var getPlainValueOf: JsScope.(value: JsValue, state: JsPlainValueState) -> Any? = { value, state ->
-        toBasicPlainValue(value, state)
-    }
+    override var getPlainValueOf: JsScope.(value: JsValue, state: JsPlainValueState) -> Any? = defaultPlainValueOf
 
     // Only the owning thread changes the depth. The renderer callback may observe it from Main.
     @Volatile

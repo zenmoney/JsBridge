@@ -116,9 +116,7 @@ actual class JsEngineContext :
     actual override val core = JsContextCore(this, nativeExceptions = JsNativeExceptionState(::hasCapturedError))
     internal val v8Runtime: V8Runtime = V8Host.getV8Instance().createV8Runtime()
 
-    actual override var getPlainValueOf: JsScope.(value: JsValue, state: JsPlainValueState) -> Any? = { value, state ->
-        toBasicPlainValue(value, state)
-    }
+    actual override var getPlainValueOf: JsScope.(value: JsValue, state: JsPlainValueState) -> Any? = defaultPlainValueOf
 
     actual override val globalThis: JsObject =
         JsObjectImpl(this, v8Runtime.getExecutor("this").execute())

@@ -1,5 +1,8 @@
 package app.zenmoney.jsbridge
 
+private const val MAX_POOLED_SCOPES = 16
+private const val MAX_VALUES_PER_POOLED_SCOPE = 256
+
 /**
  * Owns JavaScript wrappers until closed. Operations may borrow values from other scopes in the same [context].
  * [autoClose] adopts a wrapper from the context's lifetime; [escape] returns it to that lifetime.
@@ -15,6 +18,7 @@ open class JsScope internal constructor(
     }
 
     private var values: ArrayList<AutoCloseable>? = values ?: arrayListOf()
+    private var canRecycle = true
 
     @Suppress("PropertyName")
     internal var _context: JsContext? = null
@@ -42,12 +46,14 @@ open class JsScope internal constructor(
     operator fun contains(value: JsValue): Boolean = values?.getOrNull(value.core.indexInScope) === value
 
     override fun close() {
-        values
-            ?.also { values = null }
-            ?.apply {
-                forEach { it.close() }
-                clear()
-            }?.let { _context?.core?.scopeValuesPool?.add(it) }
+        val owned = values ?: return
+        values = null
+        owned.forEach { it.close() }
+        val pool = _context?.core?.scopeValuesPool
+        if (canRecycle && pool != null && pool.size < MAX_POOLED_SCOPES) {
+            owned.clear()
+            pool.add(owned)
+        }
         scope?.also { scope = null }?.tryEscape(this)
         _context = null
     }
@@ -62,6 +68,8 @@ open class JsScope internal constructor(
             return false
         }
         values.add(value)
+        // Escaping values can shrink the list before close without releasing its backing array.
+        if (values.size == MAX_VALUES_PER_POOLED_SCOPE + 1) canRecycle = false
         value.asScopeItem().let {
             it.indexInScope = values.lastIndex
             it.scope = this

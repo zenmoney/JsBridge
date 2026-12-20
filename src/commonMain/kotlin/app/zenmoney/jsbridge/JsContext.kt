@@ -755,6 +755,18 @@ internal class JsContextCore(
         }
     }
 
+    // Only the default conversion can discard scalar wrappers immediately. Objects may
+    // be keys in the graph, and a custom converter can keep any value in its scope.
+    private fun JsScope.convertMember(
+        value: JsValue,
+        state: JsPlainValueState,
+    ): Any? =
+        if (value !is JsObject && context.getPlainValueOf === defaultPlainValueOf) {
+            value.use { toPlainValue(it, state) }
+        } else {
+            toPlainValue(value.autoClose(), state)
+        }
+
     private fun JsScope.toPlainMap(
         value: JsObject,
         state: JsPlainValueState,
@@ -767,7 +779,7 @@ internal class JsContextCore(
         state[value] = result
         try {
             value.keys.forEach { property ->
-                result[property] = value[property].toPlainValue()
+                result[property] = convertMember(value.getValue(property), state)
             }
             return result
         } catch (e: Throwable) {
@@ -791,7 +803,7 @@ internal class JsContextCore(
         state[value] = result
         try {
             for (index in 0 until size) {
-                result.add(value[index].toPlainValue())
+                result.add(convertMember(value.getValue(index), state))
             }
             return result
         } catch (e: Throwable) {

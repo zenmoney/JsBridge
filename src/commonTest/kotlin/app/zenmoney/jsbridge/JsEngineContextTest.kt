@@ -27,6 +27,52 @@ class JsEngineContextTest : JsContextTest() {
     override fun createContext(): JsContext = JsContext()
 
     @Test
+    fun scopePoolReusesSmallListsAndLimitsBursts() {
+        val pool = checkNotNull(context.core.scopeValuesPool)
+        val scopes = List(1_000) { JsScope(context) }
+        scopes.forEach { it.close() }
+        assertTrue(pool.size in 1 until scopes.size)
+        val last = pool.last()
+        jsScoped(context) { JsNumber(1) }
+        assertSame(last, pool.last())
+        assertTrue(last.isEmpty())
+    }
+
+    @Test
+    fun readingManyKeysReleasesTheirWrappersDuringTraversal() {
+        val obj = context.evaluateScript("Array(1000).fill(1)") as JsObject
+        val pool = checkNotNull(context.core.scopeValuesPool)
+        pool.clear()
+        val scopes = List(2) { JsScope(context) }
+        scopes.forEach { it.close() }
+        val lists = pool.toList()
+        assertEquals(List(1000) { it.toString() }, obj.keys.toList())
+        assertTrue(lists.all { list -> pool.any { it === list } })
+    }
+
+    @Test
+    fun convertingManyScalarsKeepsTheConversionScopeSmall() {
+        val array = context.evaluateScript("Array(1000).fill(1)") as JsArray
+        val pool = checkNotNull(context.core.scopeValuesPool)
+        pool.clear()
+        JsScope(context).close()
+        val values = pool.last()
+        assertEquals(List(1000) { 1.0 }, array.toPlainList())
+        assertSame(values, pool.last())
+    }
+
+    @Test
+    fun largeScopeIsNotPooledEvenAfterItsValuesEscape() {
+        val pool = checkNotNull(context.core.scopeValuesPool)
+        pool.clear()
+        jsScoped(context) {
+            val numbers = List(1_000) { JsNumber(it) }
+            numbers.forEach { it.escape().close() }
+        }
+        assertTrue(pool.isEmpty())
+    }
+
+    @Test
     fun deferredCallKeepsArgumentsAliveAfterTheNativeCallbackReturns() {
         var result: String? = null
         jsScoped(context) {
