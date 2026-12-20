@@ -14,8 +14,10 @@ import app.zenmoney.jsbridge.webview.jsWebViewRuntimeScript
 import app.zenmoney.jsbridge.webview.testJsWebViewContext
 import app.zenmoney.jsbridge.webview.withEngineBackedWebView
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.runTest
@@ -1099,6 +1101,42 @@ class JsWebViewContextProtocolTest {
                 withTimeout(1_000) { eventLoop.runAndComplete() }
                 assertTrue(context.isClosed)
                 context.invokeOnClose { assertSame(original, it) }
+            }
+        }
+
+    @Test
+    fun asyncCloseWhileReadingRejectionPreservesTheRendererFailure() = assertCloseWhileReadingRejection(failRequest = false)
+
+    @Test
+    fun failedRequestWhileReadingRejectionDoesNotCancelTheLoop() = assertCloseWhileReadingRejection(failRequest = true)
+
+    private fun assertCloseWhileReadingRejection(failRequest: Boolean) =
+        runTest {
+            withTimerWebView { context, loop, view ->
+                val original = IllegalStateException("Renderer terminated")
+                val promise = context.evaluateScript("Promise.reject(new Error('rejected'))")
+                val result =
+                    async(start = CoroutineStart.UNDISPATCHED) {
+                        runCatching { jsScoped(context) { promise.await() } }.exceptionOrNull()
+                    }
+                assertFalse(result.isCompleted)
+                // The rejection is queued. Its first request will read the error's message.
+                if (failRequest) {
+                    view.onNextRequest = { reject -> reject(original) }
+                } else {
+                    view.beforeRequest = {
+                        view.beforeRequest = null
+                        context.core.recordCloseCause(original)
+                        context.closeAsync()
+                    }
+                }
+                testScheduler.runCurrent()
+
+                assertTrue(context.isClosed)
+                assertTrue(loop.isActive)
+                val failure = assertIs<IllegalStateException>(result.await())
+                // JVM stack-trace recovery may wrap the original exception.
+                assertSame(original, generateSequence<Throwable>(failure) { it.cause }.last())
             }
         }
 

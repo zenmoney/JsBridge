@@ -1,9 +1,12 @@
+@file:OptIn(kotlin.concurrent.atomics.ExperimentalAtomicApi::class)
+
 package app.zenmoney.jsbridge
 
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -12,7 +15,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.concurrent.atomics.AtomicReference
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.resumeWithException
 
 expect sealed interface JsPromise : JsObject
 
@@ -167,80 +172,78 @@ internal suspend fun JsValue.awaitInScope(scope: JsScope): JsValue {
     return result.getOrThrow().also { owner.core.checkOpen() }
 }
 
-private fun <T> CancellableContinuation<T>.resumeOnce(result: Result<T>) {
-    try {
-        resumeWith(result)
-    } catch (e: IllegalStateException) {
-        if (!isCompleted) {
-            throw e
-        }
+private class PromiseAwaiter(
+    val scope: JsScope,
+    val continuation: CancellableContinuation<JsValue>,
+) {
+    lateinit var closeRegistration: DisposableHandle
+}
+
+// JavaScript can keep both reactions indefinitely. Claim the waiter before reading the result,
+// since even a rejected value's message getter can invoke the other reaction.
+private inline fun AtomicReference<PromiseAwaiter?>.completeAwait(result: (JsScope) -> JsValue) {
+    val waiter = exchange(null) ?: return
+    waiter.closeRegistration.dispose()
+    if (!waiter.continuation.isCompleted) {
+        waiter.continuation.resumeWith(runCatching { result(waiter.scope) })
     }
 }
 
 @Suppress("FunctionName")
 private suspend fun JsValue._awaitInScope(scope: JsScope): JsValue {
     val thiz = this
+    if (this !is JsObject) return scope.run { JsValueAlias(thiz) }
     val owner = context
-    return with(scope) {
-        var value = thiz
-        while (true) {
-            val then = (value as? JsObject)?.get("then") as? JsFunction ?: break
-            value =
-                suspendCancellableCoroutine { cont ->
-                    val closeRegistration =
+    var value: JsValue = thiz
+    // A chain can end in a thenable that never settles. Only carry its input across steps.
+    while (value is JsObject) {
+        val current = value
+        jsScoped(owner) {
+            if (current !== thiz) autoClose(current)
+            val then = current["then"] as? JsFunction
+            if (then == null) {
+                if (current === thiz) return scope.run { JsValueAlias(thiz) }
+                return current.escape().also { scope.autoClose(it) }
+            }
+            val next =
+                suspendCancellableCoroutine<JsValue> { cont ->
+                    val waiter = PromiseAwaiter(this, cont)
+                    val pending = AtomicReference<PromiseAwaiter?>(waiter)
+                    waiter.closeRegistration =
                         owner.invokeOnClose { cause ->
-                            cont.resumeOnce(Result.failure(cause ?: JsContextClosedException(owner.id)))
+                            pending.exchange(null)?.continuation?.resumeWithException(cause ?: JsContextClosedException(owner.id))
                         }
-                    cont.invokeOnCancellation {
-                        closeRegistration.dispose()
-                    }
-                    if (cont.isCompleted) {
-                        closeRegistration.dispose()
-                        return@suspendCancellableCoroutine
-                    }
+                    cont.invokeOnCancellation { pending.exchange(null)?.closeRegistration?.dispose() }
+                    if (cont.isCompleted) return@suspendCancellableCoroutine
                     try {
                         then(
-                            JsFunction {
-                                if (cont.isCompleted) {
-                                    return@JsFunction context.UNDEFINED
+                            JsFunction { args ->
+                                val undefined = context.UNDEFINED
+                                pending.completeAwait { target ->
+                                    args.firstOrNull()?.escape()?.also { target.autoClose(it) } ?: undefined
                                 }
-                                val result =
-                                    runCatching {
-                                        it.firstOrNull()?.escape()?.also { value -> scope.autoClose(value) } ?: context.UNDEFINED
-                                    }
-                                closeRegistration.dispose()
-                                cont.resumeOnce(result)
-                                context.UNDEFINED
+                                undefined
                             },
-                            JsFunction {
-                                if (cont.isCompleted) {
-                                    return@JsFunction context.UNDEFINED
+                            JsFunction { args ->
+                                val callbackContext = context
+                                pending.completeAwait {
+                                    val error = args.firstOrNull()?.let { JsException(it) } ?: JsException("Promise rejected with no error")
+                                    // Reading an error property may close the renderer and produce a fallback message.
+                                    callbackContext.core.checkOpen()
+                                    throw error
                                 }
-                                val exception =
-                                    try {
-                                        it.firstOrNull()?.let { error -> JsException(error) }
-                                            ?: JsException(
-                                                message = "Promise rejected with no error",
-                                                cause = null,
-                                                data = emptyMap(),
-                                            )
-                                    } catch (e: Throwable) {
-                                        e
-                                    }
-                                closeRegistration.dispose()
-                                cont.resumeOnce(Result.failure(exception))
-                                context.UNDEFINED
+                                callbackContext.UNDEFINED
                             },
-                            thiz = value,
+                            thiz = current,
                         )
                     } catch (e: Throwable) {
-                        closeRegistration.dispose()
-                        cont.resumeOnce(Result.failure(e))
+                        pending.completeAwait { throw e }
                     }
                 }
             // A resolved wrapper may have been released while this continuation was queued.
             owner.core.checkOpen()
+            value = next.escape()
         }
-        if (value === thiz) JsValueAlias(thiz) else value
     }
+    return value.also { scope.autoClose(it) }
 }

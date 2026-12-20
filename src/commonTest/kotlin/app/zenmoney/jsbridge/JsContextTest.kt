@@ -1097,6 +1097,21 @@ abstract class JsContextTest {
         }
 
     @Test
+    fun awaitingNestedThenablesTransfersOnlyTheResultToTheCaller() =
+        runTestWithEventLoop {
+            val source = context.evaluateScript("({ then(resolve) { resolve({ then(next) { next({ answer: 42 }); } }); } })")
+            val result =
+                jsScoped(context) {
+                    val value = assertIs<JsObject>(source.await())
+                    assertTrue(value in this)
+                    assertEquals(42, value["answer"].int)
+                    value
+                }
+            assertTrue(result.isClosed)
+            assertFalse(source.isClosed)
+        }
+
+    @Test
     fun ignoresSubsequentThenableCompletions() =
         runTestWithEventLoop {
             val thenable =
