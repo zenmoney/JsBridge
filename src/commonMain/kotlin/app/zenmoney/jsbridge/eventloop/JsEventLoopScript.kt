@@ -12,8 +12,9 @@ internal fun eventLoopScript(
         const runtime = $asyncNotifications ? $JS_RUNTIME_BRIDGE : null;
         // The idle snapshot covers queue and observer changes. Timer registration and
         // cancellation must reach native before the context can report idle.
-        const notify = runtime && typeof runtime.asNotification === "function"
-            ? runtime.asNotification(nativeTimerEvent) : nativeTimerEvent;
+        const supportsNotifications = runtime && typeof runtime.asNotification === "function";
+        const wake = supportsNotifications ? runtime.asNotification(nativeTimerEvent) : nativeTimerEvent;
+        const notify = supportsNotifications ? runtime.asNotification(nativeTimerEvent, "oneWay") : nativeTimerEvent;
         const deferredTurn = runtime && typeof runtime.deferResult === "function"
             ? runtime.deferResult(finishTurn) : null;
         // The native dispatcher serializes turns, including the deferred read of their result.
@@ -61,7 +62,7 @@ internal fun eventLoopScript(
             const scheduled = new Map();
             // A cancellation can arrive before its registration. Preserve it across
             // child cancellation and include it in the next idle check.
-            const notifyCancellation = runtime && typeof runtime.asNotification === "function"
+            const notifyCancellation = supportsNotifications
                 ? runtime.asNotification(nativeTimerEvent, "ordered") : cancelAfterRegistration;
             function cancelAfterRegistration(registration, event, id) {
                 // Without ordered delivery the cancellation must wait for registration.
@@ -71,7 +72,7 @@ internal fun eventLoopScript(
                 return nativeTimerEvent(event, id);
             }
             // cancelChildren() can discard a registration. Its acknowledgement cannot run user JS.
-            const register = runtime && typeof runtime.asNotification === "function"
+            const register = supportsNotifications
                 ? runtime.asNotification(nativeTimerEvent, "cancellable") : nativeTimerEvent;
             return {
                 has(id) { return scheduled.has(id); },
@@ -144,7 +145,6 @@ internal fun eventLoopScript(
         let isTicking = false;
         let nextTickFailure = null;
         let isDisposed = false;
-        let listener = notify;
         let unregister = null;
         const installedProperties = [];
         const observers = [];
@@ -178,7 +178,7 @@ internal fun eventLoopScript(
             queueWakeup = "reported";
             try {
                 const result = runtime && runtime.lastReply
-                    ? notify("queued", ++stateRevision, runtime.lastReply) : notify("queued", ++stateRevision);
+                    ? wake("queued", ++stateRevision, runtime.lastReply) : wake("queued", ++stateRevision);
                 if (result && typeof result.then === "function") result.then(onWakeupReply, ignoreNotificationError);
                 else onWakeupReply(result);
             } catch (_) { queueWakeup = null; }
@@ -231,7 +231,7 @@ internal fun eventLoopScript(
         function notifyObservedCallbacks () {
             try {
                 // WebView callbacks return Promises. Observation must preserve scheduler errors.
-                ignoreRejection(listener("observe", stateRevision, observedCallbackCount));
+                ignoreRejection(notify("observe", stateRevision, observedCallbackCount));
             } catch (_) {}
         }
         function createObserver (callbackKey = false, timerFunctions = null) {
@@ -388,7 +388,6 @@ internal fun eventLoopScript(
                 // Native completion/detachment already drops the observer's state.
                 // Update the snapshot without sending an idle notification back to native.
                 changeObservedCallbackCount(-observedCallbackCount);
-                listener = null;
                 if (runtime && typeof runtime.setWorkProbe === 'function') runtime.setWorkProbe(null);
                 if (unregister) {
                     try { unregister(); } catch (_) {}

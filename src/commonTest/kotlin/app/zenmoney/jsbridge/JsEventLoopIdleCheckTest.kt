@@ -454,6 +454,23 @@ class JsEventLoopIdleCheckTest {
         }
 
     @Test
+    fun staleWakeupAfterDrainDoesNotInvalidateAnIdleCheck() =
+        runTest {
+            withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                val release = view.holdMessage { it.contains("\"queued\"") }
+                context.evaluateScript("globalThis.id = setImmediate(() => {})").close()
+                context.evaluateScript("clearImmediate(id)").close()
+                testScheduler.runCurrent()
+                view.resetTraffic()
+                val running = async(start = CoroutineStart.UNDISPATCHED) { loop.run() }
+                release()
+                withTimeout(1_000) { running.await() }
+                assertEquals(0, view.blockingFunctionCalls)
+                assertEquals(1, view.functionCalls)
+            }
+        }
+
+    @Test
     fun clearBeforeRunDoesNotNeedAnExtraPageTurnEvenWithALateNotification() =
         runTest {
             for (delayClear in listOf(false, true)) {

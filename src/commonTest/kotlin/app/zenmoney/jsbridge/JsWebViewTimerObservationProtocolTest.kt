@@ -325,8 +325,11 @@ class JsWebViewTimerObservationProtocolTest {
                 context.evaluateScript("globalThis.id = setImmediate(() => {})").close()
                 testScheduler.runCurrent()
                 assertEquals(listOf("queued"), view.nativeEvents)
+                view.resetTraffic()
                 context.evaluateScript("clearImmediate(id)").close()
                 testScheduler.runCurrent()
+                assertEquals(listOf("drained"), view.nativeEvents)
+                assertEquals(0, view.callbackReplies)
                 view.resetTraffic()
                 loop.run()
                 assertEquals(0, view.blockingFunctionCalls)
@@ -766,7 +769,6 @@ class JsWebViewTimerObservationProtocolTest {
                         """.trimIndent(),
                     ).close()
                 eventLoop.attachTo(context, observeAll)
-                webView.delayCallbackReplies = true
                 webView.resetTraffic()
                 context
                     .evaluateScript(
@@ -800,9 +802,7 @@ class JsWebViewTimerObservationProtocolTest {
                 withTimeout(1_000) { running.await() }
                 assertEquals(102, context.evaluateScript("calls").use { it.int })
                 assertEquals(listOf("observe", "observe"), webView.nativeEvents)
-                assertTrue(webView.delayedCallbackReplies.size >= 2)
-                webView.delayCallbackReplies = false
-                webView.flushCallbackReplies()
+                assertEquals(0, webView.callbackReplies)
             }
         }
 

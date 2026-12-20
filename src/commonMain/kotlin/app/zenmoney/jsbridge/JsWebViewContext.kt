@@ -183,8 +183,10 @@ class JsWebViewContext internal constructor(
                             } else {
                                 discardCallback(jsCallbackId, thiz, args, closedNotification = notification && loop?.isActive == false)
                             }
+                            // Unnumbered notifications are covered by the snapshot. Their
+                            // acknowledgements cannot resume user JS or invalidate that snapshot.
+                            if (jsCallbackId == 0 || call == 0) return
                             // An ordinary reply can resume user JS and clear a queued callback.
-                            // A notification acknowledgement must not invalidate its own wakeup.
                             if (!notification) blockingRequestId = 0
                             core.eventLoop?.onNativeReply(this@JsWebViewContext, if (notification) null else -jsCallbackId)
                         } finally {
@@ -764,6 +766,7 @@ class JsWebViewContext internal constructor(
     ) {
         releaseReplyHandles(thiz)
         args.forEach(::releaseReplyHandles)
+        if (jsCallbackId == 0) return
         val result = if (closedNotification) JsWebViewProtocolValue.Boolean(false) else JsWebViewProtocolValue.Undefined()
         sendWebViewCommand(JsWebViewMessage.CompleteNativeCallback(jsCallbackId, result))
     }
@@ -779,7 +782,7 @@ class JsWebViewContext internal constructor(
             jsFunctionScoped(this) {
                 _thiz = createWebViewValue(thiz).autoClose()
                 val result = callback(args.map(::createWebViewValue).autoClose())
-                if (core.isClosed) return@jsFunctionScoped
+                if (core.isClosed || jsCallbackId == 0) return@jsFunctionScoped
                 sendWebViewCommand(
                     JsWebViewMessage.CompleteNativeCallback(
                         jsCallbackId = jsCallbackId,
@@ -788,6 +791,7 @@ class JsWebViewContext internal constructor(
                 )
             }
         } catch (e: Throwable) {
+            if (jsCallbackId == 0) return
             if (e is JsWebViewThrownError) {
                 sendWebViewCommand(
                     JsWebViewMessage.FailNativeCallback(

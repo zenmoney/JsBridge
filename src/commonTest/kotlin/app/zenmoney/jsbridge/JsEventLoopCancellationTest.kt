@@ -124,6 +124,27 @@ class JsEventLoopCancellationTest {
         }
 
     @Test
+    fun drainedQueueStopsWaitingForItsOutstandingConfirmation() =
+        runTest {
+            withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->
+                val child = loop.launch(start = CoroutineStart.LAZY) { error("The owner did not start this child") }
+                context.evaluateScript("globalThis.id = setImmediate(() => {})").close()
+                testScheduler.runCurrent()
+                val releaseClear = view.holdMessage { it.contains("\"drained\"") }
+                context.evaluateScript("clearImmediate(id)").close()
+                val releaseRead = view.holdReply()
+                val running = async { loop.runAndComplete() }
+                testScheduler.runCurrent()
+                releaseClear()
+                testScheduler.runCurrent()
+                assertFalse(running.isCompleted)
+                child.cancel()
+                withTimeout(1_000) { running.await() }
+                releaseRead()
+            }
+        }
+
+    @Test
     fun clearingAnIntervalDuringDelayConversionDoesNotRegisterIt() =
         runTest {
             withTimerWebView(JsEventLoopPolicies()) { context, loop, view ->

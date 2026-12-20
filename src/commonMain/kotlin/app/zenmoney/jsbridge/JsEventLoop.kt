@@ -220,7 +220,11 @@ class JsEventLoop(
                 }
             }
 
-            override fun onQueueDrained(binding: JsEventLoopBinding) = removeFromReadyQueue(binding)
+            override fun onQueueDrained(binding: JsEventLoopBinding) {
+                removeFromReadyQueue(binding)
+                // A retracted turn no longer needs its outstanding queue confirmation.
+                wakeIdleWaiter()
+            }
 
             override fun onTimerExecuted() {
                 if (isCheckingForIdle || isWaitingForObservedCallbacks) signalWorkAvailable()
@@ -558,7 +562,12 @@ class JsEventLoop(
                     if (it.isCheckingForIdle) pending = true
                 }
             }
-            if (!pending) return
+            if (!pending) {
+                // A notification can already be posted behind this continuation. Give its child
+                // one turn to finish before ordering another round of snapshots.
+                if (!queuedOnly && job.children.any()) yield()
+                return
+            }
             // Confirmations can be slow. Other contexts can run while the replies are in flight.
             val ready = readyBindings.indexOfFirst { !it.recheckBeforeTick }
             if (ready < 0) {

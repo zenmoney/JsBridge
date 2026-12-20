@@ -774,6 +774,7 @@ private fun jsWebViewRuntimeBody(): String =
         let nextJsCallbackId = 1;
         let postedCalls = 0;
         const notificationReceiver = {};
+        const oneWayNotificationReceiver = {};
         const orderedNotificationReceiver = {};
         const registrationCall = Symbol();
         const cancellableNotificationReceiver = {};
@@ -887,6 +888,7 @@ private fun jsWebViewRuntimeBody(): String =
                 if (encoded === coreCodec.notHandled) throw new Error("Unsupported JsWebView value " + valueType);
                 return coreCodec.stringifyJson(encoded);
             }
+            if (!handles && value !== globalThis) throw new TypeError("One-way notifications require primitive arguments");
             let handle = handleByObject.get(value);
             let state = 0;
             if (handle === undefined) {
@@ -1029,6 +1031,12 @@ private fun jsWebViewRuntimeBody(): String =
                     const callbackId = command[1];
                     return encode(function (...args) {
                         if (disposed) throw new Error(contextClosedMessage);
+                        // ID zero needs no reply, Promise or retained callback handles.
+                        if (this === oneWayNotificationReceiver) {
+                            post('[${JsWebViewProtocolCode.CALLBACK_FUNCTION.toJson()},0,' + callbackId + ',' +
+                                encode(globalThis) + ',' + encodeAsList(args) + ']');
+                            return;
+                        }
                         const orderedNotification = this === orderedNotificationReceiver;
                         const cancellableNotification = this === cancellableNotificationReceiver;
                         const registration = orderedNotification ? args.shift() : null;
@@ -1153,6 +1161,7 @@ private fun jsWebViewRuntimeBody(): String =
             // An ordered notification takes the registration Promise as its first argument.
             // Only its call number crosses the bridge, so unrelated calls never delay cancellation.
             asNotification(callback, mode) {
+                if (mode === "oneWay") return callback.bind(oneWayNotificationReceiver);
                 if (mode === "cancellable") return callback.bind(cancellableNotificationReceiver);
                 if (mode === "ordered") return callback.bind(orderedNotificationReceiver);
                 return callback.bind(notificationReceiver);
