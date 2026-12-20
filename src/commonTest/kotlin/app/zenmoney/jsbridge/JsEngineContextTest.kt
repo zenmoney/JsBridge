@@ -183,6 +183,32 @@ class JsEngineContextTest : JsContextTest() {
     }
 
     @Test
+    fun rejectionTrackingPreservesPromiseSubclasses() =
+        runTest {
+            val loop = JsEventLoop(coroutineContext).apply { attachTo(context) }
+            try {
+                context
+                    .evaluateScript(
+                        """
+                        globalThis.events = [];
+                        globalThis.onunhandledrejection = event => events.push(event.reason);
+                        class Derived extends Promise {}
+                        const p = new Derived(resolve => resolve(42));
+                        globalThis.preserved = p.constructor === Derived && p.then(x => x) instanceof Derived;
+                        Derived.reject("chained").then();
+                        Derived.reject("handled").catch(() => {});
+                        new Derived((_, reject) => reject("unhandled"));
+                        """.trimIndent(),
+                    ).close()
+                loop.runAndComplete()
+                assertTrue(context.evaluateScript("preserved").use { it.boolean })
+                assertEquals("chained,unhandled", context.evaluateScript("events.sort().join(',')").use { it.string })
+            } finally {
+                loop.cancel()
+            }
+        }
+
+    @Test
     fun nativePromiseRejectionKeepsItsCauseAfterTheScriptThrows() =
         runTest {
             val loop = JsEventLoop(coroutineContext).apply { attachTo(context) }

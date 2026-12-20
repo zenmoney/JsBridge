@@ -1239,6 +1239,32 @@ abstract class JsContextTest {
         }
 
     @Test
+    fun handledRejectionsSkipRemainingNotificationTimers() =
+        runTestWithEventLoop { eventLoop ->
+            context
+                .evaluateScript(
+                    """
+                    globalThis.rejectionTimers = 0;
+                    const schedule = globalThis.setTimeout;
+                    globalThis.setTimeout = (...args) => {
+                        ++globalThis.rejectionTimers;
+                        return schedule(...args);
+                    };
+                    Promise.reject("caught").catch(() => {});
+                    Promise.reject("forwarded").then().catch(() => {});
+                    const deferred = Promise.reject("caught in a microtask");
+                    Promise.resolve().then(() => deferred.catch(() => {}));
+                    """.trimIndent(),
+                ).close()
+
+            eventLoop.runAndComplete()
+
+            // Only the rejection handled in a later microtask can have scheduled a timer.
+            val timers = context.evaluateScript("globalThis.rejectionTimers").use { it.int }
+            assertTrue(timers <= 1, "Scheduled $timers rejection timers")
+        }
+
+    @Test
     fun doesNotReportUnhandledPromiseRejectionWhenRejectedPromiseIsAwaitedFromNativeCode() =
         runTestWithEventLoop { eventLoop ->
             val unhandledRejections = mutableListOf<String>()

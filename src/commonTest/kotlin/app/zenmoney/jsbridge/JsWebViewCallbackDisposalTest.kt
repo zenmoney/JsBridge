@@ -90,12 +90,13 @@ class JsWebViewCallbackDisposalTest {
                 context.close()
                 if (!pending) backing.evaluateScript(script).close()
                 assertEquals(0, backing.evaluateScript("__timerMaps[0].size").use { it.int })
-                assertEquals(if (pending) 2 else 0, backing.evaluateScript("__timerScheduleCount").use { it.int })
-                if (!pending || script.contains("catch")) {
+                val unhandled = pending && !script.contains("catch")
+                assertEquals(if (unhandled) 2 else 0, backing.evaluateScript("__timerScheduleCount").use { it.int })
+                if (!unhandled) {
                     assertEquals("JsContext is closed", backing.evaluateScript("__rejection").use { it.string })
                 }
                 assertEquals(
-                    if (pending && !script.contains("catch")) "JsContext is closed" else "",
+                    if (unhandled) "JsContext is closed" else "",
                     backing.evaluateScript("__unhandledReasons.join(';')").use { it.string },
                 )
                 assertEquals(0, nativeCalls)

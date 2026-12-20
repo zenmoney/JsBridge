@@ -49,12 +49,13 @@ class JsWebViewCallbackDisposalAndroidTest {
             context.close()
             if (!pending) evaluate(webView, script)
             assertEquals("0", evaluate(webView, "__timerMaps[0].size"))
-            assertEquals(if (pending) "2" else "0", evaluate(webView, "__timerScheduleCount"))
-            if (!pending || script.contains("catch")) {
+            val unhandled = pending && !script.contains("catch")
+            assertEquals(if (unhandled) "2" else "0", evaluate(webView, "__timerScheduleCount"))
+            if (!unhandled) {
                 assertEquals("\"JsContext is closed\"", evaluate(webView, "__rejection"))
             }
             assertEquals(
-                if (pending && !script.contains("catch")) "\"JsContext is closed\"" else "\"\"",
+                if (unhandled) "\"JsContext is closed\"" else "\"\"",
                 evaluate(webView, "__unhandledReasons.join(';')"),
             )
             assertEquals(0, nativeCalls)

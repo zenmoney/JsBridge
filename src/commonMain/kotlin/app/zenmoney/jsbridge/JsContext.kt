@@ -302,7 +302,7 @@ internal val jsPromiseRejectionTrackingScript: String =
             }
         }
 
-        function track(promise) {
+        function track(promise, derived = false) {
             if (
                 !promise ||
                 typeof promise !== "object" && typeof promise !== "function" ||
@@ -316,21 +316,29 @@ internal val jsPromiseRejectionTrackingScript: String =
                 reason: undefined,
             };
             promiseStates.set(promise, state);
+            // The observer's own subscription must create a native Promise. Otherwise
+            // Symbol.species constructs the subclass again and recursively installs observers.
+            if (derived) Object.defineProperty(promise, "constructor", { configurable: true, value: nativePromise });
             nativeThen.call(
                 promise,
                 undefined,
                 reason => {
-                    state.reason = reason;
+                    if (state.handled) return;
                     deferToHostTurn(() => {
+                        if (state.handled) return;
                         deferToHostTurn(() => {
-                            if (!state.handled) {
-                                state.notified = true;
-                                dispatchPromiseRejectionEvent("unhandledrejection", promise, reason);
-                            }
+                            if (state.handled) return;
+                            state.reason = reason;
+                            state.notified = true;
+                            dispatchPromiseRejectionEvent("unhandledrejection", promise, reason);
                         });
                     });
                 },
             );
+            if (derived) {
+                delete promise.constructor;
+                return promise;
+            }
             try {
                 Object.defineProperty(promise, "constructor", {
                     configurable: true,
@@ -377,7 +385,7 @@ internal val jsPromiseRejectionTrackingScript: String =
             const promise = typeof Reflect === "object" && typeof Reflect.construct === "function"
                 ? Reflect.construct(nativePromise, [executor], new.target)
                 : new nativePromise(executor);
-            return track(promise);
+            return track(promise, new.target !== trackedPromise);
         };
         trackedPromise.prototype = nativePromise.prototype;
         if (typeof Object.setPrototypeOf === "function") {
